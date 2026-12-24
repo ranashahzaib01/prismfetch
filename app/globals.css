@@ -1,0 +1,461 @@
+/* ==========================================================================
+   app/globals.css
+   --------------------------------------------------------------------------
+   The whole visual language of PrismFetch lives here:
+
+     1. Tailwind v4 import + design tokens (@theme)
+     2. Base layer: obsidian background, animated gradient mesh, floating orbs
+     3. Glassmorphism utilities: .glass / .glass-strong / .glass-interactive
+     4. Glow button utility: .btn-glow
+     5. Keyframes: shimmer progress, smooth reveal, orb drift, spin
+     6. Small helpers: custom scrollbar, no-overflow guards, reduced motion
+
+   Tailwind CSS v4 has no tailwind.config.js - tokens are declared with @theme
+   right here, and custom classes live in @layer utilities / @layer components.
+   ========================================================================== */
+
+@import "tailwindcss";
+
+/* --------------------------------------------------------------------------
+   1. DESIGN TOKENS
+   Exposed to Tailwind, so `bg-obsidian` or `text-prism-cyan` just work.
+   -------------------------------------------------------------------------- */
+@theme {
+  --color-obsidian: #060813;
+  --color-obsidian-soft: #0a0f22;
+  --color-prism-cyan: #22d3ee;
+  --color-prism-indigo: #6366f1;
+  --color-prism-purple: #a855f7;
+
+  --font-sans: var(--font-inter), ui-sans-serif, system-ui, sans-serif;
+
+  --radius-glass: 1.25rem;
+
+  --animate-reveal: reveal 0.6s cubic-bezier(0.22, 1, 0.36, 1) both;
+  --animate-shimmer: shimmer 1.6s linear infinite;
+  --animate-orb: orb-drift 18s ease-in-out infinite;
+}
+
+/* --------------------------------------------------------------------------
+   2. BASE LAYER - obsidian canvas + ambient gradient mesh
+   -------------------------------------------------------------------------- */
+@layer base {
+  /* `overflow-x: clip` on both elements is the hard guarantee that the glowing
+     orbs (which sit outside the viewport) can never create a sideways scroll. */
+  html,
+  body {
+    max-width: 100%;
+    overflow-x: clip;
+  }
+
+  html {
+    scroll-behavior: smooth;
+    /* Sticky navbar is 72px tall, so anchors stop just below it. */
+    scroll-padding-top: 6rem;
+  }
+
+  body {
+    background-color: var(--color-obsidian);
+    color: rgb(226 232 240); /* slate-200 */
+    -webkit-font-smoothing: antialiased;
+    text-rendering: optimizeLegibility;
+    min-height: 100dvh;
+  }
+
+  /* The animated gradient mesh. A fixed, pointer-events-none layer behind all
+     content: three large radial gradients that slowly breathe. */
+  body::before {
+    content: "";
+    position: fixed;
+    inset: 0;
+    z-index: -2;
+    pointer-events: none;
+    background:
+      radial-gradient(60rem 40rem at 12% -10%, rgba(34, 211, 238, 0.16), transparent 60%),
+      radial-gradient(55rem 38rem at 88% 8%, rgba(168, 85, 247, 0.16), transparent 62%),
+      radial-gradient(70rem 45rem at 50% 108%, rgba(99, 102, 241, 0.18), transparent 60%);
+    animation: mesh-breathe 22s ease-in-out infinite alternate;
+  }
+
+  /* A very faint grid, which makes the frosted panels read as glass sitting on
+     top of a surface rather than floating in flat darkness. */
+  body::after {
+    content: "";
+    position: fixed;
+    inset: 0;
+    z-index: -2;
+    pointer-events: none;
+    opacity: 0.35;
+    background-image:
+      linear-gradient(rgba(148, 163, 184, 0.045) 1px, transparent 1px),
+      linear-gradient(90deg, rgba(148, 163, 184, 0.045) 1px, transparent 1px);
+    background-size: 56px 56px;
+    mask-image: radial-gradient(70% 60% at 50% 30%, #000 0%, transparent 100%);
+  }
+
+  /* Keyboard focus is always visible, on every interactive element. */
+  :focus-visible {
+    outline: 2px solid rgba(34, 211, 238, 0.75);
+    outline-offset: 2px;
+    border-radius: 0.5rem;
+  }
+
+  ::selection {
+    background: rgba(99, 102, 241, 0.4);
+    color: #fff;
+  }
+}
+
+/* --------------------------------------------------------------------------
+   3. GLASSMORPHISM UTILITIES
+   .glass             - the standard frosted panel
+   .glass-strong      - heavier blur + brighter rim, for hero/modal surfaces
+   .glass-interactive - .glass plus hover lift and a brightening border
+   -------------------------------------------------------------------------- */
+@layer utilities {
+  .glass {
+    background: linear-gradient(
+      145deg,
+      rgba(255, 255, 255, 0.07) 0%,
+      rgba(255, 255, 255, 0.03) 55%,
+      rgba(255, 255, 255, 0.05) 100%
+    );
+    backdrop-filter: blur(22px) saturate(140%);
+    -webkit-backdrop-filter: blur(22px) saturate(140%);
+    border: 1px solid rgba(255, 255, 255, 0.1);
+    border-radius: var(--radius-glass);
+    box-shadow:
+      0 1px 0 0 rgba(255, 255, 255, 0.08) inset,
+      0 18px 50px -20px rgba(2, 6, 23, 0.9);
+  }
+
+  .glass-strong {
+    background: linear-gradient(
+      145deg,
+      rgba(255, 255, 255, 0.1) 0%,
+      rgba(255, 255, 255, 0.04) 50%,
+      rgba(255, 255, 255, 0.07) 100%
+    );
+    backdrop-filter: blur(34px) saturate(160%);
+    -webkit-backdrop-filter: blur(34px) saturate(160%);
+    border: 1px solid rgba(255, 255, 255, 0.16);
+    border-radius: var(--radius-glass);
+    box-shadow:
+      0 1px 0 0 rgba(255, 255, 255, 0.14) inset,
+      0 0 0 1px rgba(34, 211, 238, 0.06),
+      0 30px 70px -28px rgba(2, 6, 23, 0.95);
+  }
+
+  /* Hover-responsive glass used for cards, badges and secondary buttons. */
+  .glass-interactive {
+    background: linear-gradient(
+      145deg,
+      rgba(255, 255, 255, 0.07) 0%,
+      rgba(255, 255, 255, 0.03) 55%,
+      rgba(255, 255, 255, 0.05) 100%
+    );
+    backdrop-filter: blur(22px) saturate(140%);
+    -webkit-backdrop-filter: blur(22px) saturate(140%);
+    border: 1px solid rgba(255, 255, 255, 0.1);
+    border-radius: var(--radius-glass);
+    box-shadow:
+      0 1px 0 0 rgba(255, 255, 255, 0.08) inset,
+      0 18px 50px -20px rgba(2, 6, 23, 0.9);
+    transition:
+      transform 0.25s cubic-bezier(0.22, 1, 0.36, 1),
+      border-color 0.25s ease,
+      box-shadow 0.25s ease,
+      background-color 0.25s ease;
+  }
+
+  .glass-interactive:hover {
+    transform: translateY(-3px);
+    border-color: rgba(34, 211, 238, 0.38);
+    box-shadow:
+      0 1px 0 0 rgba(255, 255, 255, 0.14) inset,
+      0 0 24px -6px rgba(34, 211, 238, 0.35),
+      0 26px 60px -24px rgba(2, 6, 23, 0.95);
+  }
+
+  .glass-interactive:active {
+    transform: translateY(-1px) scale(0.995);
+  }
+
+  /* 4. The primary call-to-action: a gradient pill with a live glow. */
+  .btn-glow {
+    position: relative;
+    background-image: linear-gradient(
+      100deg,
+      var(--color-prism-cyan),
+      var(--color-prism-indigo) 52%,
+      var(--color-prism-purple)
+    );
+    color: #05070f;
+    font-weight: 600;
+    border: 1px solid rgba(255, 255, 255, 0.18);
+    box-shadow:
+      0 0 0 1px rgba(255, 255, 255, 0.06) inset,
+      0 10px 34px -10px rgba(99, 102, 241, 0.85);
+    transition:
+      transform 0.2s cubic-bezier(0.22, 1, 0.36, 1),
+      box-shadow 0.25s ease,
+      filter 0.25s ease;
+  }
+
+  .btn-glow:hover:not(:disabled) {
+    transform: translateY(-2px);
+    filter: brightness(1.08);
+    box-shadow:
+      0 0 0 1px rgba(255, 255, 255, 0.1) inset,
+      0 16px 44px -10px rgba(99, 102, 241, 1);
+  }
+
+  .btn-glow:active:not(:disabled) {
+    transform: translateY(0) scale(0.985);
+  }
+
+  .btn-glow:disabled {
+    cursor: not-allowed;
+    filter: grayscale(0.25) brightness(0.85);
+    box-shadow: none;
+  }
+
+  /* ------------------------------------------------------------------
+     The scrolled navbar: a true floating frosted pill, not a dark slab.
+     Translucent obsidian tint + 22px blur lets the gradient mesh and the
+     page content read THROUGH the bar, which is what sells the glass.
+  ------------------------------------------------------------------ */
+  .navbar-floating {
+    position: relative;
+    background: rgba(10, 14, 31, 0.55);
+    backdrop-filter: blur(22px) saturate(160%);
+    -webkit-backdrop-filter: blur(22px) saturate(160%);
+    border: 1px solid rgba(255, 255, 255, 0.1);
+    border-radius: var(--radius-glass);
+    box-shadow:
+      0 1px 0 0 rgba(255, 255, 255, 0.1) inset,
+      0 20px 50px -26px rgba(2, 6, 23, 0.95);
+  }
+
+  /* The subtle glowing underline that makes the pill feel lit from within. */
+  .navbar-floating::after {
+    content: "";
+    position: absolute;
+    left: 10%;
+    right: 10%;
+    bottom: -1px;
+    height: 1px;
+    pointer-events: none;
+    background: linear-gradient(
+      90deg,
+      transparent,
+      var(--color-prism-cyan),
+      var(--color-prism-purple),
+      transparent
+    );
+    opacity: 0.55;
+  }
+
+  /* Thin luminous divider line. */
+  .glass-rule {
+    height: 1px;
+    background: linear-gradient(
+      90deg,
+      transparent,
+      rgba(255, 255, 255, 0.16),
+      transparent
+    );
+  }
+
+  /* The moving light sweep applied on top of an active progress bar. */
+  .shimmer {
+    position: relative;
+    overflow: hidden;
+  }
+
+  .shimmer::after {
+    content: "";
+    position: absolute;
+    inset: 0;
+    background: linear-gradient(
+      90deg,
+      transparent,
+      rgba(255, 255, 255, 0.45),
+      transparent
+    );
+    transform: translateX(-100%);
+    animation: shimmer 1.6s linear infinite;
+  }
+
+  /* Entrance animation used by sections and preview cards. */
+  .reveal {
+    animation: reveal 0.6s cubic-bezier(0.22, 1, 0.36, 1) both;
+  }
+
+  /* Text that picks up the prism gradient. */
+  .text-prism {
+    background-image: linear-gradient(
+      100deg,
+      #67e8f9,
+      #a5b4fc 48%,
+      #e9d5ff
+    );
+    -webkit-background-clip: text;
+    background-clip: text;
+    color: transparent;
+  }
+
+  /* One of the soft floating orbs in the background. */
+  .orb {
+    position: absolute;
+    border-radius: 9999px;
+    filter: blur(72px);
+    opacity: 0.5;
+    pointer-events: none;
+    animation: orb-drift 18s ease-in-out infinite;
+  }
+}
+
+/* --------------------------------------------------------------------------
+   5. KEYFRAMES
+   -------------------------------------------------------------------------- */
+@keyframes shimmer {
+  0% {
+    transform: translateX(-100%);
+  }
+  100% {
+    transform: translateX(100%);
+  }
+}
+
+@keyframes reveal {
+  from {
+    opacity: 0;
+    transform: translateY(18px) scale(0.985);
+  }
+  to {
+    opacity: 1;
+    transform: translateY(0) scale(1);
+  }
+}
+
+@keyframes orb-drift {
+  0%,
+  100% {
+    transform: translate3d(0, 0, 0) scale(1);
+  }
+  33% {
+    transform: translate3d(2.5rem, -1.75rem, 0) scale(1.08);
+  }
+  66% {
+    transform: translate3d(-2rem, 1.5rem, 0) scale(0.94);
+  }
+}
+
+@keyframes mesh-breathe {
+  0% {
+    opacity: 0.75;
+    transform: scale(1);
+  }
+  100% {
+    opacity: 1;
+    transform: scale(1.06);
+  }
+}
+
+/* Used by the skeleton placeholders while media is being resolved. */
+@keyframes pulse-soft {
+  0%,
+  100% {
+    opacity: 0.45;
+  }
+  50% {
+    opacity: 0.8;
+  }
+}
+
+@keyframes slide-in-right {
+  from {
+    opacity: 0;
+    transform: translateX(100%);
+  }
+  to {
+    opacity: 1;
+    transform: translateX(0);
+  }
+}
+
+@keyframes fade-in {
+  from {
+    opacity: 0;
+  }
+  to {
+    opacity: 1;
+  }
+}
+
+/* --------------------------------------------------------------------------
+   6. SMALL HELPERS
+   -------------------------------------------------------------------------- */
+@layer utilities {
+  .animate-pulse-soft {
+    animation: pulse-soft 1.8s ease-in-out infinite;
+  }
+
+  /* The History drawer sliding in from the right edge. */
+  .animate-slide-in {
+    animation: slide-in-right 0.32s cubic-bezier(0.22, 1, 0.36, 1) both;
+  }
+
+  /* The dimmed backdrop behind drawers and modals. */
+  .animate-fade-in {
+    animation: fade-in 0.25s ease-out both;
+  }
+
+  /* FAQ accordion: animating grid-template-rows from 0fr to 1fr is the one
+     reliable way to transition to an element's natural height in pure CSS. */
+  .accordion-panel {
+    display: grid;
+    grid-template-rows: 0fr;
+    transition: grid-template-rows 0.3s cubic-bezier(0.22, 1, 0.36, 1);
+  }
+
+  .accordion-panel[data-open="true"] {
+    grid-template-rows: 1fr;
+  }
+
+  .accordion-panel > div {
+    overflow: hidden;
+  }
+
+  /* A tidy scrollbar that matches the dark glass theme. */
+  .thin-scroll::-webkit-scrollbar {
+    width: 8px;
+    height: 8px;
+  }
+  .thin-scroll::-webkit-scrollbar-thumb {
+    background: rgba(148, 163, 184, 0.28);
+    border-radius: 9999px;
+  }
+  .thin-scroll::-webkit-scrollbar-track {
+    background: transparent;
+  }
+
+  /* Long pasted URLs must wrap instead of widening the layout. */
+  .break-url {
+    word-break: break-all;
+    overflow-wrap: anywhere;
+  }
+}
+
+/* Respect the OS "reduce motion" setting: keep the design, drop the movement. */
+@media (prefers-reduced-motion: reduce) {
+  *,
+  *::before,
+  *::after {
+    animation-duration: 0.001ms !important;
+    animation-iteration-count: 1 !important;
+    transition-duration: 0.001ms !important;
+    scroll-behavior: auto !important;
+  }
+}
