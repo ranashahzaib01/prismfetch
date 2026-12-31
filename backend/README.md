@@ -93,6 +93,8 @@ curl http://localhost:8000/api/health
 | Variable | Default | Meaning |
 |---|---|---|
 | `ALLOWED_ORIGINS` | `http://localhost:3000` | Comma-separated browser origins allowed through CORS. Add your LAN address to test from a phone. |
+| `APP_PASSWORD` | *(empty)* | Password for the API. Requests are refused while it is empty. |
+| `ALLOW_NO_PASSWORD` | *(off)* | `true` skips the password in local development. Ignored on Vercel. |
 | `MAX_FILE_SIZE_MB` | `250` | Downloads larger than this are refused with `413` instead of being streamed. |
 
 `.env` is git-ignored; `.env.example` is the committed template.
@@ -105,6 +107,14 @@ curl http://localhost:8000/api/health
 
 Liveness and capability probe. The frontend calls this on load — a successful
 reply flips the UI to **Live API**, anything else leaves it in **Demo Mode**.
+
+### `POST /api/login`
+
+Body `{ "password": "..." }`. Sets an HttpOnly session cookie that lasts 7 days.
+Every route except this one and `/api/health` answers `401` without it, or
+`503` when `APP_PASSWORD` is not configured. Changing the password ends all
+sessions. The cookie is `SameSite=Lax`, so the frontend and backend must share a
+domain (as they do on Vercel) or both be on `localhost`.
 
 ### `POST /api/extract`
 
@@ -148,6 +158,15 @@ deleted immediately if the request fails partway through.
 ---
 
 ## Security
+
+Short links are followed one step at a time and each step must be a supported
+platform on a public address. yt-dlp's generic extractor is off, image redirects
+are re-checked, and connections to private addresses are refused at connect
+time. Run the tests with `pip install httpx` and
+`python -m unittest test_security`.
+
+There is no rate limit on password attempts, so use a long random password and
+consider a Vercel Firewall rate-limit rule on `/api/login`.
 
 `assert_safe_url()` runs before **every** URL is touched. Without it this
 service would be an open SSRF proxy — anyone able to reach it could ask it to

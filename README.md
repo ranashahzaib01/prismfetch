@@ -235,6 +235,10 @@ unset so production builds call their own domain. This also applies to a local
 `npm run build` + `npm start`: set the variable before building if you want that
 to reach `http://localhost:8000`.
 
+Set `APP_PASSWORD` in the Vercel project's environment variables before
+deploying. Without it the API refuses every request except `/api/health`. Never
+use a `NEXT_PUBLIC_` name for it: those are published to the browser.
+
 The Vercel runtime has no ffmpeg, so MP3 conversion returns `503` there and video
 falls back to the best single-file stream.
 

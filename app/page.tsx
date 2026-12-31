@@ -44,6 +44,7 @@ import LoadingSkeleton from "@/components/LoadingSkeleton";
 import MediaPreview, {
   type CompletedDownload,
 } from "@/components/MediaPreview";
+import PasswordGate from "@/components/PasswordGate";
 import PlatformsGrid from "@/components/PlatformsGrid";
 import HowItWorks from "@/components/HowItWorks";
 import FaqSection from "@/components/FaqSection";
@@ -239,6 +240,11 @@ export default function Home() {
 
         if (result.ok) return { ok: true, media: result.media };
 
+        if (result.locked && mounted.current) {
+          // Session expired: bring the password box back.
+          setHealth((prev) => prev && { ...prev, authenticated: false });
+        }
+
         if (!result.offline) {
           // A real verdict about this link from a working backend.
           return { ok: false, error: result.error };
@@ -432,6 +438,13 @@ export default function Home() {
     return () => window.removeEventListener("keydown", onKeyDown);
   }, []);
 
+  /** The backend is up but this browser has not entered the password yet. */
+  const locked =
+    apiMode === "live" &&
+    health !== null &&
+    health.password_required &&
+    !health.authenticated;
+
   /* ---------------------------- render ---------------------------- */
   return (
     <div id="top" className="relative flex min-h-dvh flex-col">
@@ -488,21 +501,30 @@ export default function Home() {
         </section>
 
         {/* ====================== DOWNLOADER ====================== */}
-        <DownloaderBox
-          ref={downloaderRef}
-          url={url}
-          onUrlChange={setUrl}
-          onFetch={handleFetch}
-          isLoading={status === "loading"}
-          onNotify={notify}
-          batchItems={batchItems}
-          onQueueBatch={handleQueueBatch}
-          onSelectBatchItem={handleSelectBatchItem}
-          onClearBatch={handleClearBatch}
-          isBatchRunning={isBatchRunning}
-          apiMode={apiMode}
-          health={health}
-        />
+        {locked ? (
+          <PasswordGate
+            onUnlocked={() => {
+              setHealth((prev) => prev && { ...prev, authenticated: true });
+              setStatus((prev) => (prev === "error" ? "idle" : prev));
+            }}
+          />
+        ) : (
+          <DownloaderBox
+            ref={downloaderRef}
+            url={url}
+            onUrlChange={setUrl}
+            onFetch={handleFetch}
+            isLoading={status === "loading"}
+            onNotify={notify}
+            batchItems={batchItems}
+            onQueueBatch={handleQueueBatch}
+            onSelectBatchItem={handleSelectBatchItem}
+            onClearBatch={handleClearBatch}
+            isBatchRunning={isBatchRunning}
+            apiMode={apiMode}
+            health={health}
+          />
+        )}
 
         {/* ====================== RESULT AREA ====================== */}
         <div className="mt-6 sm:mt-8">

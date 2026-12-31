@@ -86,6 +86,10 @@ export interface BackendHealth {
   ytdlp_version: string;
   ffmpeg_available: boolean;
   max_file_size_mb: number;
+  /** False only in local development without a password. */
+  password_required: boolean;
+  /** Whether this browser already holds a valid session cookie. */
+  authenticated: boolean;
 }
 
 /** Which data source the UI is currently using. */
@@ -103,6 +107,8 @@ export type ExtractResult =
        * false -> the backend answered and rejected the link; show `error`.
        */
       offline: boolean;
+      /** true -> the session is missing or expired; show the password box. */
+      locked?: boolean;
     };
 
 /* ========================================================================== */
@@ -124,7 +130,12 @@ async function fetchWithTimeout(
   const timer = setTimeout(() => controller.abort(), timeoutMs);
 
   try {
-    return await fetch(input, { ...init, signal: controller.signal });
+    return await fetch(input, {
+      ...init,
+      // Sends the session cookie even when the API is on another port in dev.
+      credentials: "include",
+      signal: controller.signal,
+    });
   } finally {
     clearTimeout(timer);
   }
@@ -217,6 +228,35 @@ export async function checkBackendHealth(): Promise<BackendHealth | null> {
 }
 
 /**
+ * POST /api/login - trade the password for a session cookie.
+ *
+ * Returns `null` on success, or a message to show. The session is confirmed
+ * with a health check, because a browser that blocks the cookie would otherwise
+ * look logged in and then fail on every link.
+ */
+export async function login(password: string): Promise<string | null> {
+  try {
+    const response = await fetchWithTimeout(
+      `${API_BASE}/api/login`,
+      {
+        method: "POST",
+        headers: { "Content-Type": "application/json" },
+        body: JSON.stringify({ password }),
+      },
+      HEALTH_TIMEOUT_MS,
+    );
+    if (!response.ok) return await readErrorDetail(response);
+  } catch {
+    return "The server could not be reached. Try again.";
+  }
+
+  const health = await checkBackendHealth();
+  return health?.authenticated
+    ? null
+    : "Logged in, but the session was not kept. Check that cookies are allowed.";
+}
+
+/**
  * POST /api/extract - resolve a real post URL into a `MediaItem`.
  *
  * Never throws: every outcome is expressed in the returned `ExtractResult`,
@@ -247,7 +287,12 @@ export async function extractMedia(url: string): Promise<ExtractResult> {
   if (!response.ok) {
     // The backend answered and said no. That is a real, specific message
     // about THIS link, so it is shown rather than swallowed.
-    return { ok: false, offline: false, error: await readErrorDetail(response) };
+    return {
+      ok: false,
+      offline: false,
+      locked: response.status === 401,
+      error: await readErrorDetail(response),
+    };
   }
 
   let body: unknown;

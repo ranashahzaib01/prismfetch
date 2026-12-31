@@ -5,6 +5,7 @@ The PrismFetch API: a thin, well-guarded FastAPI wrapper around yt-dlp.
 
 Endpoints
     GET  /api/health    liveness + capability probe (yt-dlp version, ffmpeg)
+    POST /api/login     password -> signed session cookie
     POST /api/extract   url -> MediaItem JSON (the frontend's exact contract)
     GET  /api/download  url + format -> the real file, streamed as an attachment
 
@@ -15,7 +16,12 @@ Design notes
     * Every request that takes a URL runs through `assert_safe_url()` first.
       Without it this service is an open SSRF proxy: anyone who can reach it
       could ask it to fetch http://localhost:8080 or a cloud metadata address
-      and read the response back out.
+      and read the response back out. That check only sees the FIRST url, so
+      short links are resolved hop by hop, image redirects are re-checked, and
+      `guarded_network()` refuses non-public addresses at connect time.
+    * Everything except /api/health and /api/login needs the APP_PASSWORD
+      session cookie. A cookie, because downloads are plain link clicks and
+      cannot carry a custom header.
     * yt-dlp is blocking and CPU/network heavy, so it is run in a worker
       thread via `run_in_threadpool`. Without that, one slow extraction would
       stall the entire event loop and every other request with it.
@@ -29,25 +35,36 @@ Run it:
 
 from __future__ import annotations
 
+import asyncio
+import hashlib
+import hmac
 import ipaddress
 import os
 import re
 import shutil
 import socket
+import sys
 import tempfile
+import time
 import zipfile
+from contextlib import contextmanager
+from contextvars import ContextVar
+from functools import lru_cache
 from pathlib import Path
-from typing import Any, Literal, Optional
-from urllib.parse import urlparse
-from urllib.request import Request, urlopen
+from typing import Any, Iterator, Literal, Optional
+from urllib.error import HTTPError, URLError
+from urllib.parse import urljoin, urlparse
+from urllib.request import HTTPRedirectHandler, ProxyHandler, Request, build_opener
 
 import yt_dlp
 from dotenv import load_dotenv
-from fastapi import BackgroundTasks, FastAPI, HTTPException, Query
+from fastapi import BackgroundTasks, FastAPI, HTTPException, Query, Response
+from fastapi import Request as HttpRequest
 from fastapi.concurrency import run_in_threadpool
 from fastapi.middleware.cors import CORSMiddleware
-from fastapi.responses import FileResponse
+from fastapi.responses import FileResponse, JSONResponse
 from pydantic import BaseModel, Field
+from yt_dlp.downloader.external import FFmpegFD
 
 from extractor import AUDIO_BITRATES, build_media_item, looks_like_image
 from platforms import PLATFORM_NAMES, detect_platform
@@ -70,6 +87,26 @@ ALLOWED_ORIGINS: list[str] = [
 MAX_FILE_SIZE_MB: int = int(os.getenv("MAX_FILE_SIZE_MB", "250"))
 MAX_FILE_SIZE_BYTES: int = MAX_FILE_SIZE_MB * 1024 * 1024
 
+# The shared password. Only ever read from the environment.
+APP_PASSWORD: str = os.getenv("APP_PASSWORD", "")
+
+ON_VERCEL: bool = bool(os.getenv("VERCEL") or os.getenv("VERCEL_ENV"))
+
+# With no APP_PASSWORD every protected request is refused. Local development
+# can opt out explicitly; the opt-out is ignored on Vercel, so forgetting the
+# variable there locks the API instead of opening it.
+ALLOW_NO_PASSWORD: bool = (
+    os.getenv("ALLOW_NO_PASSWORD", "").strip().lower() == "true" and not ON_VERCEL
+)
+
+SESSION_COOKIE = "prismfetch_session"
+SESSION_SECONDS = 7 * 24 * 60 * 60
+
+# Reachable without the password. Everything else is protected by default, so
+# a route added later cannot be exposed by accident. (/docs and friends are
+# only reachable when the backend runs on its own: vercel.json sends it /api/*.)
+PUBLIC_PATHS = {"/", "/docs", "/openapi.json", "/api/health", "/api/login"}
+
 app = FastAPI(
     title="PrismFetch API",
     version="1.0.0",
@@ -81,11 +118,74 @@ app = FastAPI(
     ),
 )
 
+
+# ---------------------------------------------------------------------------
+# Password protection
+# ---------------------------------------------------------------------------
+
+
+def _sign_session(expires: str) -> str:
+    """HMAC of the expiry, keyed by the password: changing it logs everyone out."""
+    key = hashlib.sha256(b"prismfetch-session:" + APP_PASSWORD.encode()).digest()
+    return hmac.new(key, expires.encode(), hashlib.sha256).hexdigest()
+
+
+def is_authenticated(cookies: dict[str, str]) -> bool:
+    """True when the request may use the protected routes."""
+    if not APP_PASSWORD:
+        return ALLOW_NO_PASSWORD
+
+    expires, _, signature = cookies.get(SESSION_COOKIE, "").partition(".")
+    if not re.fullmatch(r"[0-9]{1,12}", expires):
+        return False
+    if not hmac.compare_digest(signature.encode(), _sign_session(expires).encode()):
+        return False
+    return int(expires) > time.time()
+
+
+class PasswordMiddleware:
+    """Refuse every path outside PUBLIC_PATHS without a valid session."""
+
+    def __init__(self, app: Any) -> None:
+        self.app = app
+
+    async def __call__(self, scope: Any, receive: Any, send: Any) -> None:
+        if scope["type"] == "lifespan":
+            await self.app(scope, receive, send)
+            return
+
+        if scope["type"] == "http":
+            request = HttpRequest(scope)
+            if scope["path"] in PUBLIC_PATHS or is_authenticated(request.cookies):
+                await self.app(scope, receive, send)
+                return
+
+            if APP_PASSWORD:
+                refusal = JSONResponse(
+                    {"detail": "Enter the password to use this site."}, status_code=401
+                )
+            else:
+                refusal = JSONResponse({"detail": NO_PASSWORD_HINT}, status_code=503)
+            await refusal(scope, receive, send)
+
+        # Anything else (websockets) has no route here and is simply dropped.
+
+
+NO_PASSWORD_HINT = (
+    "This server has no APP_PASSWORD configured, so it is refusing requests."
+)
+
+# Added BEFORE CORS so that CORS ends up outermost: preflights are answered
+# without a cookie, and a 401 still carries the CORS headers the UI needs.
+app.add_middleware(PasswordMiddleware)
+
 # Only the browser origins listed in .env may call this API.
 app.add_middleware(
     CORSMiddleware,
     allow_origins=ALLOWED_ORIGINS,
-    allow_credentials=False,
+    # The session cookie needs credentials. Never combine that with a wildcard:
+    # Starlette would then echo back any origin at all.
+    allow_credentials="*" not in ALLOWED_ORIGINS,
     allow_methods=["GET", "POST", "OPTIONS"],
     allow_headers=["*"],
     # Lets the browser read the filename we put on the download response.
@@ -111,11 +211,92 @@ class HealthResponse(BaseModel):
     ytdlp_version: str
     ffmpeg_available: bool
     max_file_size_mb: int
+    password_required: bool
+    authenticated: bool
+
+
+class LoginRequest(BaseModel):
+    """Body of POST /api/login."""
+
+    password: str = Field(..., min_length=1, max_length=1024)
 
 
 # ---------------------------------------------------------------------------
 # Safety: URL validation (SSRF protection)
 # ---------------------------------------------------------------------------
+
+
+BLOCKED_MESSAGE = "Blocked a connection to a non-public address"
+
+_NAT64 = ipaddress.ip_network("64:ff9b::/96")
+
+
+def _is_public_address(address: str) -> bool:
+    """True only for a globally routable unicast IP."""
+    try:
+        ip = ipaddress.ip_address(address)
+    except ValueError:
+        return False
+
+    if isinstance(ip, ipaddress.IPv6Address):
+        # IPv6 forms that carry an IPv4 address: judge the one inside.
+        inner = ip.ipv4_mapped or ip.sixtofour
+        if ip in _NAT64:
+            inner = ipaddress.IPv4Address(int(ip) & 0xFFFFFFFF)
+        if inner is not None:
+            ip = inner
+
+    return ip.is_global and not ip.is_multicast and not ip.is_reserved
+
+
+class BlockedAddressError(OSError):
+    """An outgoing connection was aimed at a non-public address."""
+
+
+_network_guarded: ContextVar[bool] = ContextVar("network_guarded", default=False)
+
+
+def _connect_audit_hook(event: str, args: tuple[Any, ...]) -> None:
+    """
+    Abort guarded connections to private addresses, at the moment of connect.
+
+    Python raises the `socket.connect` audit event with the final IP address,
+    so this covers what URL checks cannot: redirects followed inside yt-dlp,
+    media URLs taken from a page, and DNS answers that change after the check.
+    """
+    if event != "socket.connect" or not _network_guarded.get():
+        return
+    address = args[1]
+    if not (isinstance(address, tuple) and _is_public_address(str(address[0]))):
+        raise BlockedAddressError(BLOCKED_MESSAGE)
+
+
+sys.addaudithook(_connect_audit_hook)
+
+
+@contextmanager
+def guarded_network() -> Iterator[None]:
+    """
+    Only public addresses may be connected to inside this block.
+
+    Scoped to the current worker thread so the server's own sockets are left
+    alone. Threads started inside the block are NOT covered, which is why
+    BASE_YDL_OPTS keeps yt-dlp single-threaded.
+    """
+    token = _network_guarded.set(True)
+    try:
+        yield
+    finally:
+        _network_guarded.reset(token)
+
+
+def _refuse_ffmpeg_download(*_args: Any, **_kwargs: Any) -> bool:
+    raise yt_dlp.utils.DownloadError("This stream type is not supported")
+
+
+# ffmpeg is a separate process, so the guard above cannot see its connections.
+# It may still merge and convert local files, just not fetch URLs itself.
+FFmpegFD.real_download = _refuse_ffmpeg_download
 
 
 def _is_public_ip(host: str) -> bool:
@@ -138,24 +319,7 @@ def _is_public_ip(host: str) -> bool:
     if not resolved:
         return False
 
-    for entry in resolved:
-        address = entry[4][0]
-        try:
-            ip = ipaddress.ip_address(address)
-        except ValueError:
-            return False
-
-        if (
-            ip.is_private
-            or ip.is_loopback
-            or ip.is_link_local
-            or ip.is_multicast
-            or ip.is_reserved
-            or ip.is_unspecified
-        ):
-            return False
-
-    return True
+    return all(_is_public_address(entry[4][0]) for entry in resolved)
 
 
 def assert_safe_url(url: str) -> str:
@@ -210,6 +374,102 @@ def require_supported_platform(url: str) -> dict[str, Any]:
     return platform
 
 
+# ---------------------------------------------------------------------------
+# Safety: short links and redirects
+# ---------------------------------------------------------------------------
+
+#: yt-dlp extractors that may run. "generic" (fetch any page) is left out, and
+#: so are the two that only follow short links - resolve_media_url() does that.
+ALLOWED_EXTRACTORS = [
+    r"youtube.*",
+    r"instagram.*",
+    r"tiktok.*",
+    r"facebook.*",
+    r"twitter(?!:shortener).*",
+    r"pinterest.*",
+]
+
+MAX_REDIRECTS = 5
+
+
+class _NoRedirect(HTTPRedirectHandler):
+    """Report a redirect as an HTTPError instead of following it."""
+
+    def redirect_request(self, *_args: Any, **_kwargs: Any) -> None:
+        return None
+
+
+class _CheckedRedirect(HTTPRedirectHandler):
+    """Follow redirects, but validate every target first."""
+
+    max_redirections = MAX_REDIRECTS
+
+    def redirect_request(self, req, fp, code, msg, headers, newurl):  # type: ignore[no-untyped-def]
+        assert_safe_url(newurl)
+        return super().redirect_request(req, fp, code, msg, headers, newurl)
+
+
+# ProxyHandler({}) = connect directly. Through a proxy the guard would only
+# ever see the proxy's address, never the real destination.
+_no_redirect_opener = build_opener(ProxyHandler({}), _NoRedirect)
+_image_opener = build_opener(ProxyHandler({}), _CheckedRedirect)
+
+
+@lru_cache(maxsize=1)
+def _platform_extractors() -> list[Any]:
+    pattern = re.compile("|".join(f"(?:{p})" for p in ALLOWED_EXTRACTORS), re.IGNORECASE)
+    return [
+        ie
+        for ie in yt_dlp.extractor.gen_extractor_classes()
+        if pattern.fullmatch(ie.IE_NAME)
+    ]
+
+
+def _next_hop(url: str) -> Optional[str]:
+    """The absolute URL this one redirects to, or None. Blocking."""
+    # t.co only sends a real redirect to non-browser clients.
+    request = Request(url, headers={"User-Agent": "curl/8.0"})
+    try:
+        with guarded_network(), _no_redirect_opener.open(request, timeout=10):
+            return None
+    except HTTPError as error:
+        location = error.headers.get("Location")
+        error.close()
+        if error.code in (301, 302, 303, 307, 308) and location:
+            return urljoin(url, location)
+        return None
+    except (URLError, OSError, ValueError) as error:
+        if BLOCKED_MESSAGE in str(error):
+            raise HTTPException(status_code=400, detail=f"{BLOCKED_MESSAGE}.")
+        raise HTTPException(status_code=502, detail="That short link could not be opened.")
+
+
+def resolve_media_url(url: str) -> tuple[str, dict[str, Any]]:
+    """
+    Validate a URL and follow short links to the real post. Blocking.
+
+    t.co, pin.it, fb.watch and similar can point anywhere, so each step is
+    checked for BOTH a public address and a supported platform before it is
+    requested. Stops at the first URL a platform extractor recognises.
+    """
+    for _ in range(MAX_REDIRECTS + 1):
+        url = assert_safe_url(url)
+        platform = require_supported_platform(url)
+
+        if any(ie.suitable(url) for ie in _platform_extractors()):
+            return url, platform
+
+        target = _next_hop(url)
+        if target is None:
+            raise HTTPException(
+                status_code=422,
+                detail="That link does not lead to a post that can be downloaded.",
+            )
+        url = target
+
+    raise HTTPException(status_code=422, detail="That link redirects too many times.")
+
+
 def safe_filename(name: str, fallback: str = "prismfetch") -> str:
     """Strip characters that are illegal in Windows and macOS file names."""
     cleaned = re.sub(r'[\\/:*?"<>|\r\n\t]+', "", name or "").strip()
@@ -228,6 +488,12 @@ BASE_YDL_OPTS: dict[str, Any] = {
     "noplaylist": False,
     # Surface the real reason instead of printing to stderr and continuing.
     "ignoreerrors": False,
+    "allowed_extractors": ALLOWED_EXTRACTORS,
+    # The three below keep every connection visible to guarded_network():
+    # no proxy, no helper threads, no external downloader.
+    "proxy": "",
+    "concurrent_fragment_downloads": 1,
+    "hls_prefer_native": True,
 }
 
 
@@ -253,6 +519,9 @@ def _classify_media_error(message: str) -> HTTPException:
     Order matters - the earlier branches are substrings of the later ones.
     """
     lowered = message.lower()
+
+    if BLOCKED_MESSAGE.lower() in lowered:
+        return HTTPException(status_code=400, detail=f"{BLOCKED_MESSAGE}.")
 
     # BEFORE the private/login branch: the bot-check message also contains
     # "sign in", and calling it "private" sends the user hunting for the wrong
@@ -303,7 +572,7 @@ def _classify_media_error(message: str) -> HTTPException:
             detail="That post no longer exists or has been removed.",
         )
 
-    if "unsupported url" in lowered:
+    if "unsupported url" in lowered or "no suitable extractor" in lowered:
         return HTTPException(
             status_code=422,
             detail=f"Unsupported link. PrismFetch handles {PLATFORM_NAMES}.",
@@ -340,7 +609,7 @@ def _extract_info(url: str) -> dict[str, Any]:
     options = {**BASE_YDL_OPTS, "skip_download": True}
 
     try:
-        with yt_dlp.YoutubeDL(options) as ydl:
+        with guarded_network(), yt_dlp.YoutubeDL(options) as ydl:
             info = ydl.extract_info(url, download=False)
     except yt_dlp.utils.DownloadError as error:
         raise _classify_media_error(str(error))
@@ -364,7 +633,7 @@ def _extract_info(url: str) -> dict[str, Any]:
 
 
 @app.get("/api/health", response_model=HealthResponse, tags=["system"])
-async def health() -> HealthResponse:
+async def health(request: HttpRequest) -> HealthResponse:
     """
     Liveness and capability probe.
 
@@ -376,7 +645,39 @@ async def health() -> HealthResponse:
         ytdlp_version=getattr(yt_dlp.version, "__version__", "unknown"),
         ffmpeg_available=ffmpeg_available(),
         max_file_size_mb=MAX_FILE_SIZE_MB,
+        password_required=not (ALLOW_NO_PASSWORD and not APP_PASSWORD),
+        authenticated=is_authenticated(request.cookies),
     )
+
+
+# ---------------------------------------------------------------------------
+# POST /api/login
+# ---------------------------------------------------------------------------
+
+
+@app.post("/api/login", status_code=204, tags=["system"])
+async def login(payload: LoginRequest, request: HttpRequest) -> Response:
+    """Exchange the password for a session cookie scripts cannot read."""
+    if not APP_PASSWORD:
+        raise HTTPException(status_code=503, detail=NO_PASSWORD_HINT)
+
+    if not hmac.compare_digest(payload.password.encode(), APP_PASSWORD.encode()):
+        # Slows a single guesser down. Not a rate limit - see backend/README.md.
+        await asyncio.sleep(1)
+        raise HTTPException(status_code=401, detail="Wrong password.")
+
+    expires = str(int(time.time()) + SESSION_SECONDS)
+    response = Response(status_code=204)
+    response.set_cookie(
+        SESSION_COOKIE,
+        f"{expires}.{_sign_session(expires)}",
+        max_age=SESSION_SECONDS,
+        httponly=True,
+        samesite="lax",
+        secure=ON_VERCEL or request.url.scheme == "https",
+        path="/api",
+    )
+    return response
 
 
 # ---------------------------------------------------------------------------
@@ -397,8 +698,7 @@ async def extract(payload: ExtractRequest) -> dict[str, Any]:
         422 - valid link, but unsupported / private / removed / empty
         500 - unexpected extractor failure
     """
-    url = assert_safe_url(payload.url)
-    platform = require_supported_platform(url)
+    url, platform = await run_in_threadpool(resolve_media_url, payload.url)
 
     info = await run_in_threadpool(_extract_info, url)
 
@@ -433,7 +733,7 @@ def _download_media(url: str, format_selector: str, workdir: str) -> Path:
         "merge_output_format": "mp4",
     }
 
-    with yt_dlp.YoutubeDL(options) as ydl:
+    with guarded_network(), yt_dlp.YoutubeDL(options) as ydl:
         ydl.download([url])
 
     return _only_file_in(workdir)
@@ -477,7 +777,7 @@ def _download_audio(url: str, bitrate: int, workdir: str) -> Path:
         }
 
         try:
-            with yt_dlp.YoutubeDL(options) as ydl:
+            with guarded_network(), yt_dlp.YoutubeDL(options) as ydl:
                 ydl.download([url])
             return _only_file_in(workdir, preferred_suffix=".mp3")
         except Exception as error:  # noqa: BLE001 - retried below
@@ -517,7 +817,8 @@ def _fetch_image(image_url: str, destination: Path) -> None:
         image_url,
         headers={"User-Agent": "Mozilla/5.0 (compatible; PrismFetch/1.0)"},
     )
-    with urlopen(request, timeout=30) as response:  # noqa: S310 - URL validated above
+    # Redirects are re-validated by _CheckedRedirect, connections by the guard.
+    with guarded_network(), _image_opener.open(request, timeout=30) as response:
         destination.write_bytes(response.read(MAX_FILE_SIZE_BYTES + 1))
 
 
@@ -589,8 +890,7 @@ async def download(
     Everything is written into a fresh temporary directory which a
     BackgroundTask removes once the response has been fully delivered.
     """
-    url = assert_safe_url(url)
-    require_supported_platform(url)
+    url, _platform = await run_in_threadpool(resolve_media_url, url)
 
     if download_type == "mp3" and bitrate not in AUDIO_BITRATES:
         raise HTTPException(
@@ -711,7 +1011,7 @@ async def download(
         # Same vocabulary as /api/extract, so a TLS or bot-check problem reads
         # the same whether it surfaces while reading metadata or while fetching
         # the actual bytes.
-        if isinstance(error, yt_dlp.utils.DownloadError):
+        if isinstance(error, yt_dlp.utils.DownloadError) or BLOCKED_MESSAGE in str(error):
             raise _classify_media_error(str(error))
 
         raise HTTPException(
