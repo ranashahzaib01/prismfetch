@@ -141,7 +141,7 @@ Streams the real file back as an attachment, with
 
 | Query | Example | Result |
 |---|---|---|
-| `format_id` | `format_id=bestvideo[height<=720][ext=mp4]+bestaudio[ext=m4a]/...` | A video file |
+| `format_id` | The `id` of a format, exactly as `/api/extract` returned it | A video file |
 | `type=mp3&bitrate=` | `type=mp3&bitrate=320` | Audio transcoded to MP3 (needs ffmpeg) |
 | `type=image&index=` | `type=image&index=2` | One carousel photo |
 | `type=zip&indexes=` | `type=zip&indexes=1,3` | Selected photos as a ZIP (all photos when `indexes` is omitted) |

@@ -85,6 +85,7 @@ from extractor import (
     DIRECT_VIDEO_ID,
     build_media_item,
     build_photos,
+    is_issued_selector,
     looks_like_image,
 )
 from platforms import detect_platform
@@ -309,6 +310,7 @@ class Budget:
         if parent is not None:
             self.deadline = min(self.deadline, parent.deadline)
         self.bytes_left = max_bytes
+        self.parent = parent
 
     def remaining(self) -> float:
         """Seconds left, or LimitError when there are none."""
@@ -318,6 +320,9 @@ class Budget:
         return left
 
     def spend(self, count: int) -> None:
+        """Charge this budget and the request's, so nothing starts from zero."""
+        if self.parent is not None:
+            self.parent.spend(count)
         if self.bytes_left is not None:
             self.bytes_left -= count
             if self.bytes_left < 0:
@@ -690,16 +695,40 @@ FFMPEG_INPUT_LIMITS = [
 ]
 
 
+def _skip_id3_tags(file: Any) -> bool:
+    """
+    Move past any ID3 tags, to where the audio has to start. True if any.
+
+    ffmpeg skips them when it guesses a format, so a playlist behind a tag is
+    still a playlist to it. The tag alone therefore proves nothing.
+    """
+    position = 0
+    for _ in range(8):
+        file.seek(position)
+        header = file.read(10)
+        if len(header) < 10 or not header.startswith(b"ID3"):
+            break
+        size = 0
+        for byte in header[6:10]:  # four 7-bit bytes
+            size = (size << 7) | (byte & 0x7F)
+        position += 10 + size + (10 if header[5] & 0x10 else 0)
+    file.seek(position)
+    return position > 0
+
+
 def _is_media_file(path: Path) -> bool:
     """Check a file's first bytes. Its name and Content-Type can both lie."""
     with path.open("rb") as file:
-        head = file.read(512)
+        tagged = _skip_id3_tags(file)
+        head = file.read(4096)
+    if tagged:
+        head = head.lstrip(b"\0")  # padding between the tag and the audio
 
     return (
         head[4:8] in (b"ftyp", b"moov", b"mdat", b"moof", b"styp", b"sidx", b"wide", b"free", b"skip")
         or head.startswith((
             b"\x1a\x45\xdf\xa3",  # Matroska / WebM
-            b"FLV", b"OggS", b"fLaC", b"ID3",
+            b"FLV", b"OggS", b"fLaC",
             b"\x00\x00\x01\xba",  # MPEG program stream
             b"\x30\x26\xb2\x75",  # ASF / WMV
         ))
@@ -718,21 +747,29 @@ def _require_media_file(path: Path) -> None:
         )
 
 
-class _TimedPopen(ytdlp_ffmpeg.Popen):
-    """yt-dlp runs ffmpeg with no time limit; give it the request's."""
+class _LimitedPopen(ytdlp_ffmpeg.Popen):
+    """
+    Runs yt-dlp's ffmpeg and ffprobe within our limits.
+
+    yt-dlp gives them no timeout, and `postprocessor_args` reaches ffmpeg's
+    inputs but not the ffprobe call made before an MP3 conversion.
+    """
 
     @classmethod
     def run(cls, *args: Any, timeout: Optional[float] = None, **kwargs: Any) -> Any:
         budget = _request_budget.get()
         if timeout is None and budget is not None:
             timeout = budget.remaining()
+        command, *rest = args
+        if "-format_whitelist" not in command:
+            command = [command[0], *FFMPEG_INPUT_LIMITS, *command[1:]]
         try:
-            return super().run(*args, timeout=timeout, **kwargs)
+            return super().run(command, *rest, timeout=timeout, **kwargs)
         except subprocess.TimeoutExpired:
             raise LimitError(SLOW_MESSAGE) from None
 
 
-ytdlp_ffmpeg.Popen = _TimedPopen
+ytdlp_ffmpeg.Popen = _LimitedPopen
 
 
 class GuardedYoutubeDL(yt_dlp.YoutubeDL):
@@ -743,7 +780,9 @@ class GuardedYoutubeDL(yt_dlp.YoutubeDL):
     """
 
     def dl(self, name: str, info: Any, subtitle: bool = False, test: bool = False) -> Any:
-        # A little over the limit, so the progress hook's clearer message wins.
+        # Runs once per stream (video, then audio). The request's own budget is
+        # what limits them together. A little over the limit here, so that the
+        # progress hook's clearer message wins.
         with guarded_network(MAX_DOWNLOAD_SECONDS, MAX_FILE_SIZE_BYTES + 8 * 1024 * 1024):
             result = super().dl(name, info, subtitle, test)
         # Before any merge or conversion gets to open it.
@@ -1515,7 +1554,7 @@ async def download(
     format_id: Optional[str] = Query(
         None,
         description=(
-            "yt-dlp format selector from `VideoFormat.id`, e.g. "
+            "A `VideoFormat.id` exactly as /api/extract returned it, e.g. "
             "`bestvideo[height<=720][ext=mp4]+bestaudio[ext=m4a]/...`, or "
             "`direct` / `direct-mp3` for media that is one plain file"
         ),
@@ -1546,7 +1585,11 @@ async def download(
     Everything is written into a fresh temporary directory which a
     BackgroundTask removes once the response has been fully delivered.
     """
-    _request_budget.set(Budget(MAX_DOWNLOAD_SECONDS))
+    # Everything this request reads, over all streams, photos and retries: one
+    # file of the largest allowed size, plus the pages needed to find it.
+    _request_budget.set(
+        Budget(MAX_DOWNLOAD_SECONDS, MAX_FILE_SIZE_BYTES + 8 * 1024 * 1024 + MAX_METADATA_BYTES)
+    )
     resolved = await run_in_threadpool(resolve_media_url, url)
     url = resolved.url
 
@@ -1661,6 +1704,11 @@ async def download(
                 raise HTTPException(
                     status_code=400,
                     detail="Pass either `format_id` or `type` (mp3 / image / zip).",
+                )
+            if not is_issued_selector(format_id):
+                raise HTTPException(
+                    status_code=400,
+                    detail="Unknown `format_id`. Use one returned by /api/extract.",
                 )
             path = await run_in_threadpool(_download_media, url, format_id, workdir)
 

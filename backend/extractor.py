@@ -23,6 +23,7 @@ Two shapes can come back:
 from __future__ import annotations
 
 import math
+import re
 from datetime import datetime, timezone
 from typing import Any, Optional
 
@@ -165,6 +166,38 @@ def _best_audio_size(formats: list[dict[str, Any]]) -> float:
     return min(usable) if usable else 0.0
 
 
+#: For sites that publish one file and no resolution.
+BEST_SELECTOR = "bestvideo[ext=mp4]+bestaudio[ext=m4a]/best/bestvideo+bestaudio/bestvideo"
+
+
+def _rung_selector(dimension: str, height: int, silent: bool) -> str:
+    """The yt-dlp selector for "at most this resolution"."""
+    return (
+        f"bestvideo[{dimension}<={height}][ext=mp4]+bestaudio[ext=m4a]/"
+        f"best[{dimension}<={height}][ext=mp4]/"
+        f"best[{dimension}<={height}]/"
+        # Sites that only publish separate non-MP4 streams.
+        f"bestvideo[{dimension}<={height}]+bestaudio"
+        + (f"/bestvideo[{dimension}<={height}]" if silent else "")
+    )
+
+
+def is_issued_selector(format_id: str) -> bool:
+    """
+    True only for a selector this module could have produced.
+
+    The id comes back from the browser, and yt-dlp's selector language can ask
+    for far more than one video ("all", "mergeall", "137,136,135").
+    """
+    if format_id == BEST_SELECTOR:
+        return True
+    match = re.match(r"bestvideo\[(width|height)<=([0-9]{1,5})\]", format_id)
+    return match is not None and format_id in (
+        _rung_selector(match[1], int(match[2]), silent=False),
+        _rung_selector(match[1], int(match[2]), silent=True),
+    )
+
+
 def build_video_formats(info: dict[str, Any]) -> list[dict[str, Any]]:
     """
     Produce the `formats[]` array: up to three MP4 rows plus one MP3 row.
@@ -234,14 +267,7 @@ def build_video_formats(info: dict[str, Any]) -> list[dict[str, Any]]:
 
         results.append(
             {
-                "id": (
-                    f"bestvideo[{dimension}<={height}][ext=mp4]+bestaudio[ext=m4a]/"
-                    f"best[{dimension}<={height}][ext=mp4]/"
-                    f"best[{dimension}<={height}]/"
-                    # Sites that only publish separate non-MP4 streams.
-                    f"bestvideo[{dimension}<={height}]+bestaudio"
-                    + (f"/bestvideo[{dimension}<={height}]" if silent else "")
-                ),
+                "id": _rung_selector(dimension, height, silent),
                 "label": f"{height}p MP4",
                 "quality": f"{height}p",
                 "container": "mp4",
@@ -255,7 +281,7 @@ def build_video_formats(info: dict[str, Any]) -> list[dict[str, Any]]:
         size = max((_format_size(f) or 0 for f in raw_formats), default=0)
         results.append(
             {
-                "id": "bestvideo[ext=mp4]+bestaudio[ext=m4a]/best/bestvideo+bestaudio/bestvideo",
+                "id": BEST_SELECTOR,
                 "label": "Best quality MP4",
                 "quality": "Best available",
                 "container": "mp4",

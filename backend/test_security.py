@@ -30,6 +30,7 @@ from fastapi import HTTPException  # noqa: E402
 from fastapi.testclient import TestClient  # noqa: E402
 
 import main  # noqa: E402
+from extractor import BEST_SELECTOR  # noqa: E402
 
 VIDEO = "https://www.youtube.com/watch?v=dQw4w9WgXcQ"
 
@@ -382,6 +383,10 @@ class ResourceLimitTests(unittest.TestCase):
                 self.start("image/png")
                 self.wfile.write(png(800, 600) + bytes(1000))
 
+            def serve_video_mp4(self):
+                self.start("video/mp4", Content_Length=str(len(test.video)))
+                self.wfile.write(test.video)
+
             def serve_fake_mp4(self):
                 self.start("video/mp4")
                 self.wfile.write(test.playlist.encode())
@@ -483,6 +488,95 @@ class ResourceLimitTests(unittest.TestCase):
         # Proves the attack is real without the limits, then that they stop it.
         self.assertEqual(ffmpeg("-i", "evil.mp4", "leak.mp3"), 0)
         self.assertNotEqual(ffmpeg(*main.FFMPEG_INPUT_LIMITS, "-i", "evil.mp4", "leak2.mp3"), 0)
+
+    def test_playlist_behind_an_id3_tag_is_refused(self):
+        def tag(size):
+            return b"ID3\x04\0\0" + bytes([0, 0, size >> 7, size & 0x7F]) + bytes(size)
+
+        playlist = self.PLAYLISTS["hls"].format("secret.m4a").encode()
+        song = b"\xff\xfb\x90\x64" + bytes(200)
+        for data, expected in (
+            (tag(300) + playlist, False),
+            (tag(5) + tag(200) + playlist, False),
+            (tag(300) + bytes(20) + playlist, False),
+            (tag(300), False),
+            (playlist, False),
+            (tag(300) + song, True),
+            (tag(5) + tag(200) + bytes(20) + song, True),
+            (song, True),
+            (CLIP, True),
+            (b"\0\0\x01\xba" + bytes(60), True),  # MPEG program stream
+            (bytes(20) + song, False),
+        ):
+            path = self.path / "a.mp3"
+            path.write_bytes(data)
+            self.assertEqual(main._is_media_file(path), expected, data[:12])
+
+    @unittest.skipUnless(shutil.which("ffprobe"), "needs ffprobe")
+    def test_ytdlp_ffprobe_refuses_playlists(self):
+        sound, evil = self.path / "secret.m4a", self.path / "evil.mp4"
+        make = ["ffmpeg", "-nostdin", "-loglevel", "error", "-f", "lavfi", "-i", "sine=duration=1", str(sound)]
+        subprocess.run(make, check=True, timeout=30)
+        evil.write_text(self.PLAYLISTS["concat"].format("secret.m4a"))
+        probe = ["ffprobe", "-loglevel", "error", "-show_streams", str(evil)]
+        # Without the limits ffprobe does open the other file.
+        self.assertIn(b"codec_name=aac", subprocess.run(probe, capture_output=True, timeout=30).stdout)
+
+        with main.GuardedYoutubeDL({**main.BASE_YDL_OPTS}) as ydl:
+            tool = main.ytdlp_ffmpeg.FFmpegExtractAudioPP(ydl)
+            self.assertEqual(tool.get_audio_codec(str(sound)), "aac")
+            self.assertIsNone(tool.get_audio_codec(str(evil)))
+
+    # Several streams in one request
+
+    def test_size_budget_is_for_the_whole_request(self):
+        """Real downloads through the API: each stream fits, together they do not."""
+        client = TestClient(main.app)
+        client.post("/api/login", json={"password": PASSWORD})
+        size = 400_000
+        self.video = CLIP + bytes(size)
+        fetched = []
+
+        def many_streams(_url, _format_id, folder):
+            for number in range(8):
+                with main.guarded_network(30), main.GuardedYoutubeDL({**main.BASE_YDL_OPTS}) as ydl:
+                    info = {"url": f"{self.base}/video.mp4?{number}", "id": "x", "title": "x",
+                            "ext": "mp4", "protocol": "http"}
+                    ydl.dl(str(Path(folder) / f"{number}.mp4"), info)
+                    fetched.append(number)
+            return Path(folder) / "0.mp4"
+
+        # The allowance is 8 MB over these, so shrink it to nothing.
+        real_budget = main.Budget
+
+        def small(seconds, max_bytes=None, parent=None):
+            is_request = parent is None and max_bytes is not None
+            return real_budget(seconds, size * 3 if is_request else max_bytes, parent)
+
+        with patch.object(main, "_download_media", many_streams), patch.object(main, "Budget", small):
+            reply = client.get("/api/download", params={
+                "url": self.base + "/photo.png", "format_id": BEST_SELECTOR})
+        self.assertEqual(reply.status_code, 413, reply.text)
+        self.assertEqual(fetched, [0, 1])
+
+    def test_only_issued_format_ids_are_accepted(self):
+        for silent in (False, True):
+            audio = "none" if silent else "aac"
+            for size in ({"width": 1920, "height": 1080}, {"width": 1080, "height": 1920}, {}):
+                formats = [{"vcodec": "h264", "acodec": audio, "ext": "mp4", **size}]
+                row = main.build_media_item({"formats": formats, "title": "T"}, "", {})["formats"][0]
+                self.assertTrue(main.is_issued_selector(row["id"]), row["id"])
+
+        client = TestClient(main.app)
+        client.post("/api/login", json={"password": PASSWORD})
+        good = "bestvideo[height<=720][ext=mp4]+bestaudio[ext=m4a]/best"
+        with patch.object(main, "_download_media") as download:
+            for bad in ("all", "mergeall", "137,136", "best", good, good + ",all"):
+                reply = client.get("/api/download", params={"url": self.base + "/photo.png", "format_id": bad})
+                self.assertEqual(reply.status_code, 400, bad)
+                # A 400 for some other reason would prove nothing.
+                self.assertIn("Unknown `format_id`", reply.json()["detail"], bad)
+            download.assert_not_called()
 
     # 4 - total deadline
 
