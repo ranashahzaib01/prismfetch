@@ -53,6 +53,7 @@ import tempfile
 import threading
 import time
 import zipfile
+import zlib
 from contextlib import contextmanager
 from concurrent.futures import ThreadPoolExecutor
 from contextvars import ContextVar, copy_context
@@ -74,7 +75,9 @@ from fastapi.middleware.cors import CORSMiddleware
 from fastapi.responses import FileResponse, JSONResponse
 from pydantic import BaseModel, Field
 from yt_dlp.downloader import PROTOCOL_MAP
+from yt_dlp.networking._urllib import HTTPHandler as YtdlpHTTPHandler
 from yt_dlp.networking.common import _REQUEST_HANDLERS
+from yt_dlp.postprocessor import ffmpeg as ytdlp_ffmpeg
 
 from extractor import (
     AUDIO_BITRATES,
@@ -112,6 +115,15 @@ ALLOWED_ORIGINS: list[str] = [
 
 MAX_FILE_SIZE_MB: int = int(os.getenv("MAX_FILE_SIZE_MB", "250"))
 MAX_FILE_SIZE_BYTES: int = MAX_FILE_SIZE_MB * 1024 * 1024
+
+# Total time for one request, however many files or attempts it involves. The
+# download limit stays under Vercel's 300 s so the user gets a real message.
+MAX_DOWNLOAD_SECONDS: int = int(os.getenv("MAX_DOWNLOAD_SECONDS", "240"))
+MAX_EXTRACT_SECONDS = 50  # the UI stops waiting at 60
+
+# What yt-dlp may read while working out what a page contains.
+MAX_METADATA_BYTES = 32 * 1024 * 1024
+METADATA_SECONDS = 45
 
 # The shared password. Only ever read from the environment.
 APP_PASSWORD: str = os.getenv("APP_PASSWORD", "")
@@ -279,6 +291,99 @@ class BlockedAddressError(OSError):
     """An outgoing connection was aimed at a non-public address."""
 
 
+SLOW_MESSAGE = "The site took too long to answer"
+LARGE_MESSAGE = "The site sent more data than allowed"
+
+
+class LimitError(OSError):
+    """A fetch ran past its time or size budget."""
+
+
+class Budget:
+    """Seconds and bytes that everything inside one block has to share."""
+
+    def __init__(
+        self, seconds: float, max_bytes: Optional[int] = None, parent: Optional["Budget"] = None
+    ) -> None:
+        self.deadline = time.monotonic() + seconds
+        if parent is not None:
+            self.deadline = min(self.deadline, parent.deadline)
+        self.bytes_left = max_bytes
+
+    def remaining(self) -> float:
+        """Seconds left, or LimitError when there are none."""
+        left = self.deadline - time.monotonic()
+        if left <= 0:
+            raise LimitError(SLOW_MESSAGE)
+        return left
+
+    def spend(self, count: int) -> None:
+        if self.bytes_left is not None:
+            self.bytes_left -= count
+            if self.bytes_left < 0:
+                raise LimitError(LARGE_MESSAGE)
+
+
+#: The whole HTTP request's budget, and the one for the fetch in progress.
+_request_budget: ContextVar[Optional[Budget]] = ContextVar("request_budget", default=None)
+_fetch_budget: ContextVar[Optional[Budget]] = ContextVar("fetch_budget", default=None)
+
+_original_readinto = socket.SocketIO.readinto
+
+
+def _readinto_within_budget(self: socket.SocketIO, buffer: Any) -> Optional[int]:
+    """
+    Apply the current budget to every socket read.
+
+    A socket timeout only limits the wait for the NEXT byte, so a server that
+    drips data never trips it. All of http.client reads through here, headers
+    included, which covers urllib and yt-dlp alike.
+    """
+    budget = _fetch_budget.get()
+    if budget is None:
+        return _original_readinto(self, buffer)
+
+    left = budget.remaining()
+    timeout = self._sock.gettimeout()  # type: ignore[attr-defined]
+    if timeout is None or timeout > left:
+        self._sock.settimeout(left)  # type: ignore[attr-defined]
+    try:
+        count = _original_readinto(self, buffer)
+    except TimeoutError:
+        budget.remaining()  # reports the budget when that is what ran out
+        raise
+    budget.spend(count or 0)
+    return count
+
+
+socket.SocketIO.readinto = _readinto_within_budget  # type: ignore[method-assign]
+
+
+def _inflate(data: bytes, wbits: int) -> bytes:
+    decoder = zlib.decompressobj(wbits)
+    result = decoder.decompress(data, MAX_METADATA_BYTES)
+    if decoder.unconsumed_tail:
+        raise LimitError(LARGE_MESSAGE)
+    return result
+
+
+def _bounded_gzip(data: bytes) -> bytes:
+    return _inflate(data, zlib.MAX_WBITS | 16) if data else data
+
+
+def _bounded_deflate(data: bytes) -> bytes:
+    if not data:
+        return data
+    try:
+        return _inflate(data, -zlib.MAX_WBITS)
+    except zlib.error:
+        return _inflate(data, zlib.MAX_WBITS)
+
+
+# yt-dlp unpacks compressed pages in one go: a few KB could become gigabytes.
+YtdlpHTTPHandler.gz = staticmethod(_bounded_gzip)
+YtdlpHTTPHandler.deflate = staticmethod(_bounded_deflate)
+
 _network_guarded: ContextVar[bool] = ContextVar("network_guarded", default=False)
 
 
@@ -303,17 +408,20 @@ sys.addaudithook(_connect_audit_hook)
 
 
 @contextmanager
-def guarded_network() -> Iterator[None]:
+def guarded_network(seconds: float, max_bytes: Optional[int] = None) -> Iterator[None]:
     """
-    Only public addresses may be connected to inside this block.
+    Only public addresses may be connected to inside this block, and all reads
+    in it share one time and size budget (never outliving the request's own).
 
     Scoped to the current worker thread so the server's own sockets are left
     alone. Threads started inside the block inherit it (see below).
     """
     token = _network_guarded.set(True)
+    budget = _fetch_budget.set(Budget(seconds, max_bytes, _request_budget.get()))
     try:
         yield
     finally:
+        _fetch_budget.reset(budget)
         _network_guarded.reset(token)
 
 
@@ -321,8 +429,8 @@ _original_thread_start = threading.Thread.start
 
 
 def _start_thread_guarded(self: threading.Thread) -> None:
-    """New threads begin with an empty context, so hand the guard on to them."""
-    if _network_guarded.get():
+    """New threads begin with an empty context, so hand the limits on to them."""
+    if _network_guarded.get() or _request_budget.get():
         context, run = copy_context(), self.run
         self.run = lambda: context.run(run)  # type: ignore[method-assign]
     _original_thread_start(self)
@@ -338,6 +446,8 @@ def _refuse_external_download(*_args: Any, **_kwargs: Any) -> bool:
 # curl_cffi opens its connections in C, out of the guard's sight. It is not in
 # requirements.txt; this keeps yt-dlp from using it if it is installed anyway.
 _REQUEST_HANDLERS.pop("CurlCFFI", None)
+# Websockets bypass the budget, and only feed live streams that are refused below.
+_REQUEST_HANDLERS.pop("Websockets", None)
 
 # These downloaders hand the URL to another program (ffmpeg, rtmpdump, mpv...),
 # whose connections the guard cannot see. ffmpeg may still merge and convert
@@ -506,7 +616,7 @@ def _probe(url: str) -> Probe:
     agent = "curl/8.0" if host in SHORTENER_HOSTS else BROWSER_UA
     request = Request(url, headers={"User-Agent": agent, "Accept": "*/*"})
     try:
-        with guarded_network(), _no_redirect_opener.open(request, timeout=10) as response:
+        with guarded_network(15, MAX_HTML_BYTES), _no_redirect_opener.open(request, timeout=10) as response:
             return Probe(content_type=response.headers.get("Content-Type", ""))
     except HTTPError as error:
         location = error.headers.get("Location")
@@ -516,7 +626,7 @@ def _probe(url: str) -> Probe:
         return Probe()
     except (OSError, ValueError, ProtocolError) as error:
         if BLOCKED_MESSAGE in str(error):
-            raise HTTPException(status_code=400, detail=f"{BLOCKED_MESSAGE}.")
+            raise _refusal(str(error))
         return Probe()
 
 
@@ -570,6 +680,78 @@ def safe_filename(name: str, fallback: str = "prismfetch") -> str:
 # yt-dlp helpers
 # ---------------------------------------------------------------------------
 
+#: Formats that hold their own media. Playlist-like ones (hls, concat, dash...)
+#: are missing on purpose: they make ffmpeg open whatever files they name.
+FFMPEG_INPUT_LIMITS = [
+    "-protocol_whitelist", "file,crypto,data",
+    "-format_whitelist",
+    "mov,mp4,m4a,3gp,3g2,mj2,matroska,webm,mpegts,mpeg,flv,avi,asf,"
+    "mp3,aac,ogg,flac,wav",
+]
+
+
+def _is_media_file(path: Path) -> bool:
+    """Check a file's first bytes. Its name and Content-Type can both lie."""
+    with path.open("rb") as file:
+        head = file.read(512)
+
+    return (
+        head[4:8] in (b"ftyp", b"moov", b"mdat", b"moof", b"styp", b"sidx", b"wide", b"free", b"skip")
+        or head.startswith((
+            b"\x1a\x45\xdf\xa3",  # Matroska / WebM
+            b"FLV", b"OggS", b"fLaC", b"ID3",
+            b"\x00\x00\x01\xba",  # MPEG program stream
+            b"\x30\x26\xb2\x75",  # ASF / WMV
+        ))
+        or (head[:4] == b"RIFF" and head[8:12] in (b"AVI ", b"WAVE"))
+        # MPEG transport stream: a sync byte every 188 bytes.
+        or (len(head) > 188 and head[0] == 0x47 and head[188] == 0x47)
+        # MP3 / AAC frame sync.
+        or (len(head) > 1 and head[0] == 0xFF and head[1] & 0xE0 == 0xE0)
+    )
+
+
+def _require_media_file(path: Path) -> None:
+    if not _is_media_file(path):
+        raise HTTPException(
+            status_code=422, detail="The site did not return a real video or audio file."
+        )
+
+
+class _TimedPopen(ytdlp_ffmpeg.Popen):
+    """yt-dlp runs ffmpeg with no time limit; give it the request's."""
+
+    @classmethod
+    def run(cls, *args: Any, timeout: Optional[float] = None, **kwargs: Any) -> Any:
+        budget = _request_budget.get()
+        if timeout is None and budget is not None:
+            timeout = budget.remaining()
+        try:
+            return super().run(*args, timeout=timeout, **kwargs)
+        except subprocess.TimeoutExpired:
+            raise LimitError(SLOW_MESSAGE) from None
+
+
+ytdlp_ffmpeg.Popen = _TimedPopen
+
+
+class GuardedYoutubeDL(yt_dlp.YoutubeDL):
+    """
+    yt-dlp with separate budgets for reading pages and for the media itself.
+
+    Use inside guarded_network(METADATA_SECONDS, MAX_METADATA_BYTES).
+    """
+
+    def dl(self, name: str, info: Any, subtitle: bool = False, test: bool = False) -> Any:
+        # A little over the limit, so the progress hook's clearer message wins.
+        with guarded_network(MAX_DOWNLOAD_SECONDS, MAX_FILE_SIZE_BYTES + 8 * 1024 * 1024):
+            result = super().dl(name, info, subtitle, test)
+        # Before any merge or conversion gets to open it.
+        if not subtitle and not test and Path(name).is_file():
+            _require_media_file(Path(name))
+        return result
+
+
 #: Options shared by every call. `skip_download` is added for metadata reads.
 BASE_YDL_OPTS: dict[str, Any] = {
     "quiet": True,
@@ -584,7 +766,7 @@ BASE_YDL_OPTS: dict[str, Any] = {
     "proxy": "",
     "hls_prefer_native": True,
     # A downloaded "video" may really be a playlist naming other URLs or files.
-    "postprocessor_args": {"ffmpeg_i": ["-protocol_whitelist", "file,crypto,data"]},
+    "postprocessor_args": {"ffmpeg_i": FFMPEG_INPUT_LIMITS},
     "socket_timeout": 15,
     "retries": 3,
     "fragment_retries": 3,
@@ -610,6 +792,15 @@ _YTDLP_ADVICE = re.compile(
 )
 
 
+def _refusal(message: str) -> Optional[HTTPException]:
+    """The HTTP error for one of our own limits, if that is what this is."""
+    lowered = message.lower()
+    for text, status in ((BLOCKED_MESSAGE, 400), (SLOW_MESSAGE, 504), (LARGE_MESSAGE, 413)):
+        if text.lower() in lowered:
+            return HTTPException(status_code=status, detail=f"{text}.")
+    return None
+
+
 def _classify_media_error(message: str) -> HTTPException:
     """
     Turn a yt-dlp failure message into an HTTP error the UI can present.
@@ -624,8 +815,9 @@ def _classify_media_error(message: str) -> HTTPException:
     message = _YTDLP_ADVICE.split(message, maxsplit=1)[0].strip()
     lowered = message.lower()
 
-    if BLOCKED_MESSAGE.lower() in lowered:
-        return HTTPException(status_code=400, detail=f"{BLOCKED_MESSAGE}.")
+    refused = _refusal(message)
+    if refused:
+        return refused
 
     # BEFORE the private/login branch: the bot-check message also contains
     # "sign in", and calling it "private" sends the user hunting for the wrong
@@ -729,11 +921,17 @@ def _extract_info(url: str) -> dict[str, Any]:
     options = {**BASE_YDL_OPTS, "skip_download": True}
 
     try:
-        with guarded_network(), yt_dlp.YoutubeDL(options) as ydl:
+        with (
+            guarded_network(METADATA_SECONDS, MAX_METADATA_BYTES),
+            GuardedYoutubeDL(options) as ydl,
+        ):
             info = ydl.extract_info(url, download=False)
     except yt_dlp.utils.DownloadError as error:
         raise _classify_media_error(str(error))
     except Exception as error:  # noqa: BLE001 - last-resort guard
+        refused = _refusal(str(error))
+        if refused:
+            raise refused
         raise HTTPException(
             status_code=500,
             detail=f"Unexpected extractor failure: {error.__class__.__name__}",
@@ -759,7 +957,7 @@ def _probe_photo(url: str, referer: str = "") -> Optional[dict[str, Any]]:
     Returns a yt-dlp-shaped image entry, or None for icons and non-images.
     """
     try:
-        with guarded_network(), _open_checked(url, referer=referer) as response:
+        with guarded_network(15, MAX_HTML_BYTES), _open_checked(url, referer=referer) as response:
             head = response.read(64 * 1024)
             length = response.headers.get("Content-Length") or ""
     except (HTTPException, OSError, ValueError, ProtocolError):
@@ -786,7 +984,7 @@ def _probe_photo(url: str, referer: str = "") -> Optional[dict[str, Any]]:
 def _probe_video(url: str, referer: str = "") -> Optional[dict[str, Any]]:
     """Check that a URL really is a video file, reading only its headers."""
     try:
-        with guarded_network(), _open_checked(url, referer=referer) as response:
+        with guarded_network(15, MAX_HTML_BYTES), _open_checked(url, referer=referer) as response:
             content_type = response.headers.get("Content-Type", "")
             length = response.headers.get("Content-Length") or ""
             final_url = response.geturl()
@@ -833,7 +1031,7 @@ def _page_info(url: str) -> dict[str, Any]:
     Raises HTTPException(422) when the page offers nothing usable.
     """
     try:
-        with guarded_network(), _open_checked(url) as response:
+        with guarded_network(20, MAX_HTML_BYTES + 64 * 1024), _open_checked(url) as response:
             final_url = response.geturl()
             content_type = response.headers.get("Content-Type", "")
             if "html" not in content_type.lower():
@@ -859,8 +1057,9 @@ def _page_info(url: str) -> dict[str, Any]:
             detail = f"That page could not be opened (the site replied {error.code})."
         raise HTTPException(status_code=422, detail=detail)
     except (OSError, ValueError, ProtocolError) as error:
-        if BLOCKED_MESSAGE in str(error):
-            raise HTTPException(status_code=400, detail=f"{BLOCKED_MESSAGE}.")
+        refused = _refusal(str(error))
+        if refused:
+            raise refused
         if isinstance(getattr(error, "reason", error), ssl.SSLError):
             raise _classify_media_error("certificate verify failed")
         raise HTTPException(status_code=422, detail="That page could not be opened.")
@@ -1051,6 +1250,8 @@ async def extract(payload: ExtractRequest) -> dict[str, Any]:
         422 - valid link, but private / removed / no video or photo in it
         500 - unexpected extractor failure
     """
+    # Context variables are per request here, so there is nothing to reset.
+    _request_budget.set(Budget(MAX_EXTRACT_SECONDS))
     resolved = await run_in_threadpool(resolve_media_url, payload.url)
     info = await run_in_threadpool(load_media, resolved)
 
@@ -1073,14 +1274,17 @@ def _stop_when_too_big(progress: dict[str, Any]) -> None:
         raise _too_big()
 
 
-def _fetch_file(url: str, destination: Path, referer: str = "") -> None:
-    """Stream one file to disk, up to the size limit. Blocking."""
-    with guarded_network(), _open_checked(url, timeout=30, referer=referer) as response:
+def _fetch_file(
+    url: str, destination: Path, referer: str = "", max_bytes: Optional[int] = None
+) -> None:
+    """Stream one file to disk within the size and time limits. Blocking."""
+    limit = MAX_FILE_SIZE_BYTES if max_bytes is None else max_bytes
+    with guarded_network(MAX_DOWNLOAD_SECONDS), _open_checked(url, timeout=30, referer=referer) as response:
         with destination.open("wb") as output:
             written = 0
             while chunk := response.read(1024 * 1024):
                 written += len(chunk)
-                if written > MAX_FILE_SIZE_BYTES:
+                if written > limit:
                     raise _too_big()
                 output.write(chunk)
 
@@ -1095,21 +1299,25 @@ def _download_direct(resolved: Resolved, workdir: str, bitrate: Optional[int]) -
 
     video = Path(workdir) / f"{safe_filename(info['title'])}.{info['ext']}"
     _fetch_file(info["_direct_video"], video, info["_referer"])
+    _require_media_file(video)
     if bitrate is None:
         return video
 
     audio = video.with_suffix(".mp3")
-    result = subprocess.run(  # noqa: S603 - fixed arguments, no shell
-        [
-            "ffmpeg", "-nostdin", "-loglevel", "error",
-            # The "video" may really be a playlist naming other URLs.
-            "-protocol_whitelist", "file", "-i", f"file:{video}",
-            "-vn", "-b:a", f"{bitrate}k", f"file:{audio}",
-        ],
-        capture_output=True,
-        timeout=240,
-        check=False,
-    )
+    budget = _request_budget.get()
+    try:
+        result = subprocess.run(  # noqa: S603 - fixed arguments, no shell
+            [
+                "ffmpeg", "-nostdin", "-loglevel", "error",
+                *FFMPEG_INPUT_LIMITS, "-i", f"file:{video}",
+                "-vn", "-b:a", f"{bitrate}k", f"file:{audio}",
+            ],
+            capture_output=True,
+            timeout=budget.remaining() if budget else MAX_DOWNLOAD_SECONDS,
+            check=False,
+        )
+    except subprocess.TimeoutExpired:
+        raise LimitError(SLOW_MESSAGE) from None
     if result.returncode != 0 or not audio.exists():
         raise HTTPException(status_code=422, detail="That video has no audio track.")
     return audio
@@ -1137,7 +1345,10 @@ def _download_media(url: str, format_selector: str, workdir: str) -> Path:
         "merge_output_format": "mp4",
     }
 
-    with guarded_network(), yt_dlp.YoutubeDL(options) as ydl:
+    with (
+        guarded_network(METADATA_SECONDS, MAX_METADATA_BYTES),
+        GuardedYoutubeDL(options) as ydl,
+    ):
         ydl.download([url])
 
     return _only_file_in(workdir)
@@ -1183,7 +1394,10 @@ def _download_audio(url: str, bitrate: int, workdir: str) -> Path:
         }
 
         try:
-            with guarded_network(), yt_dlp.YoutubeDL(options) as ydl:
+            with (
+                guarded_network(METADATA_SECONDS, MAX_METADATA_BYTES),
+                GuardedYoutubeDL(options) as ydl,
+            ):
                 ydl.download([url])
             return _only_file_in(workdir, preferred_suffix=".mp3")
         except HTTPException:  # over the size limit; "best" is only bigger
@@ -1218,7 +1432,13 @@ def _only_file_in(workdir: str, preferred_suffix: Optional[str] = None) -> Path:
     return max(files, key=lambda p: p.stat().st_size)
 
 
-def _fetch_image(image_url: str, folder: Path, name: str, referer: str = "") -> Path:
+def _fetch_image(
+    image_url: str,
+    folder: Path,
+    name: str,
+    referer: str = "",
+    max_bytes: Optional[int] = None,
+) -> Path:
     """
     Download one image and name it after what it really is. Blocking.
 
@@ -1226,7 +1446,7 @@ def _fetch_image(image_url: str, folder: Path, name: str, referer: str = "") -> 
     an image (an error page, say) is refused rather than saved as a photo.
     """
     path = folder / f"{name}.part"
-    _fetch_file(image_url, path, referer)
+    _fetch_file(image_url, path, referer, max_bytes)
 
     with path.open("rb") as image:
         details = image_info(image.read(64))
@@ -1235,6 +1455,24 @@ def _fetch_image(image_url: str, folder: Path, name: str, referer: str = "") -> 
             status_code=422, detail="The site did not return a usable image."
         )
     return path.rename(folder / f"{name}.{details[0]}")
+
+
+def _build_zip(urls: dict[int, str], archive_path: Path, referer: str = "") -> None:
+    """
+    Download numbered photos into one ZIP. Blocking.
+
+    The size limit covers the photos TOGETHER, and is checked while they are
+    being fetched rather than once everything is already on disk.
+    """
+    folder = archive_path.parent / "images"
+    folder.mkdir()
+    left = MAX_FILE_SIZE_BYTES
+    for number, url in urls.items():
+        left -= _fetch_image(url, folder, f"{number:02d}", referer, left).stat().st_size
+
+    with zipfile.ZipFile(archive_path, "w", zipfile.ZIP_DEFLATED) as archive:
+        for image in sorted(folder.iterdir()):
+            archive.write(image, arcname=image.name)
 
 
 def _collect_photo_urls(info: dict[str, Any]) -> list[str]:
@@ -1308,6 +1546,7 @@ async def download(
     Everything is written into a fresh temporary directory which a
     BackgroundTask removes once the response has been fully delivered.
     """
+    _request_budget.set(Budget(MAX_DOWNLOAD_SECONDS))
     resolved = await run_in_threadpool(resolve_media_url, url)
     url = resolved.url
 
@@ -1402,27 +1641,20 @@ async def download(
                 else:
                     wanted = list(range(1, len(photo_urls) + 1))
 
-                wanted = [i for i in wanted if 1 <= i <= len(photo_urls)]
+                # Each photo once: "1,1,1,..." must not fetch it again and again.
+                wanted = sorted({i for i in wanted if 1 <= i <= len(photo_urls)})
                 if not wanted:
                     raise HTTPException(
                         status_code=422, detail="No valid photo indexes were given."
                     )
 
-                images_dir = Path(workdir) / "images"
-                images_dir.mkdir()
-                for i in wanted:
-                    await run_in_threadpool(
-                        _fetch_image,
-                        photo_urls[i - 1],
-                        images_dir,
-                        f"{i:02d}",
-                        info.get("_referer", ""),
-                    )
-
                 path = Path(workdir) / f"{title}.zip"
-                with zipfile.ZipFile(path, "w", zipfile.ZIP_DEFLATED) as archive:
-                    for image in sorted(images_dir.iterdir()):
-                        archive.write(image, arcname=image.name)
+                await run_in_threadpool(
+                    _build_zip,
+                    {i: photo_urls[i - 1] for i in wanted},
+                    path,
+                    info.get("_referer", ""),
+                )
 
         else:
             if not format_id:
@@ -1447,7 +1679,10 @@ async def download(
         # Same vocabulary as /api/extract, so a TLS or bot-check problem reads
         # the same whether it surfaces while reading metadata or while fetching
         # the actual bytes.
-        if isinstance(error, yt_dlp.utils.DownloadError) or BLOCKED_MESSAGE in str(error):
+        refused = _refusal(str(error))
+        if refused:
+            raise refused
+        if isinstance(error, yt_dlp.utils.DownloadError):
             raise _classify_media_error(str(error))
 
         raise HTTPException(

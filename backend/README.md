@@ -95,6 +95,7 @@ curl http://localhost:8000/api/health
 | `ALLOWED_ORIGINS` | `http://localhost:3000` | Comma-separated browser origins allowed through CORS. Add your LAN address to test from a phone. |
 | `APP_PASSWORD` | *(empty)* | Password for the API. Requests are refused while it is empty. |
 | `ALLOW_NO_PASSWORD` | *(off)* | `true` skips the password in local development. Ignored on Vercel. |
+| `MAX_DOWNLOAD_SECONDS` | `240` | Total time for one download, conversion included. Then `504`. Raise it for long videos on a slow connection. |
 | `MAX_FILE_SIZE_MB` | `250` | Downloads larger than this are refused with `413` instead of being streamed. |
 
 `.env` is git-ignored; `.env.example` is the committed template.
@@ -165,6 +166,10 @@ address, image redirects
 are re-checked, and connections to private addresses are refused at connect
 time. Run the tests with `pip install httpx` and
 `python -m unittest test_security`.
+
+Every request has a total time limit, pages read by yt-dlp are capped at 32 MB
+(also after decompression), a ZIP's photos share one size limit, and ffmpeg only
+opens files checked to be real media.
 
 There is no rate limit on password attempts, so use a long random password and
 consider a Vercel Firewall rate-limit rule on `/api/login`.

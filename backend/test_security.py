@@ -5,11 +5,15 @@ Security tests. No internet needed.
     python -m unittest test_security
 """
 
+import gzip
 import os
 import secrets
+import shutil
 import socket
 import struct
+import subprocess
 import threading
+import time
 import unittest
 from http.server import BaseHTTPRequestHandler
 from pathlib import Path
@@ -28,6 +32,10 @@ from fastapi.testclient import TestClient  # noqa: E402
 import main  # noqa: E402
 
 VIDEO = "https://www.youtube.com/watch?v=dQw4w9WgXcQ"
+
+
+#: Just enough of an MP4 to be recognised as one.
+CLIP = b"\x00\x00\x00\x18ftypisom" + bytes(12)
 
 
 def status_of(call, *args):
@@ -143,7 +151,7 @@ class ConnectionGuardTests(unittest.TestCase):
         self.server.server_close()
 
     def test_ytdlp_cannot_reach_loopback(self):
-        with main.guarded_network(), yt_dlp.YoutubeDL({**main.BASE_YDL_OPTS}) as ydl:
+        with main.guarded_network(30), main.GuardedYoutubeDL({**main.BASE_YDL_OPTS}) as ydl:
             with self.assertRaises(Exception) as caught:
                 ydl.urlopen(self.url)
         self.assertIn(main.BLOCKED_MESSAGE, str(caught.exception))
@@ -187,7 +195,7 @@ class HostileSiteTests(unittest.TestCase):
         self.pages = pages = {
             "/photo.png": ("image/png", png(800, 600)),
             "/icon.png": ("image/png", png(32, 32)),
-            "/clip.mp4": ("video/mp4", b"video bytes"),
+            "/clip.mp4": ("video/mp4", CLIP),
             "/fake.jpg": (html, b"<title>not a photo</title>"),
             "/post": (html, b'<title>T</title><meta property="og:title" content="A &amp; B">'
                             b'<meta property="og:image" content="/photo.png">'
@@ -266,8 +274,8 @@ class HostileSiteTests(unittest.TestCase):
         self.assertEqual(LocalServer.hits, 0)
 
     def test_ytdlp_redirect_and_threads(self):
-        with main.guarded_network(), yt_dlp.YoutubeDL({**main.BASE_YDL_OPTS}) as ydl:
-            self.assertEqual(ydl.urlopen(self.base + "/clip.mp4").read(), b"video bytes")
+        with main.guarded_network(30), main.GuardedYoutubeDL({**main.BASE_YDL_OPTS}) as ydl:
+            self.assertEqual(ydl.urlopen(self.base + "/clip.mp4").read(), CLIP)
             with self.assertRaisesRegex(Exception, main.BLOCKED_MESSAGE):
                 ydl.urlopen(self.base + "/to-private")
             errors = []
@@ -303,12 +311,197 @@ class HostileSiteTests(unittest.TestCase):
             cover = get("/video-post", type="cover")
         self.assertEqual(cover.headers["content-type"], "image/png")
         for video in (get("/clip.mp4", format_id="direct"), tier3, get("/video-post", format_id=row)):
-            self.assertEqual(video.content, b"video bytes")
+            self.assertEqual(video.content, CLIP)
             self.assertEqual(video.headers["content-type"], "video/mp4")
             self.assertIn("attachment", video.headers["content-disposition"])
         with patch.object(main, "MAX_FILE_SIZE_BYTES", 5):
             self.assertEqual(get("/clip.mp4", format_id="direct").status_code, 413)
         self.assertEqual(get("/to-private", format_id="direct").status_code, 400)
+
+
+class ResourceLimitTests(unittest.TestCase):
+    """A public site that sends too much, too slowly, or lies about its files."""
+
+    PLAYLISTS = {
+        "hls": "#EXTM3U\n#EXT-X-TARGETDURATION:9\n#EXTINF:9,\nfile:{0}\n#EXT-X-ENDLIST\n",
+        "concat": "ffconcat version 1.0\nfile '{0}'\n",
+    }
+
+    def setUp(self):
+        self.hits = hits = []
+        test = self
+
+        class Site(BaseHTTPRequestHandler):
+            def do_GET(self):  # noqa: N802
+                hits.append(self.path)
+                name = self.path.split("?")[0]
+                try:
+                    getattr(self, "serve_" + name.strip("/").replace(".", "_"))()
+                except OSError:
+                    pass  # the client hung up, which is the point
+
+            def start(self, kind, **headers):
+                self.send_response(200)
+                self.send_header("Content-Type", kind)
+                for key, value in headers.items():
+                    self.send_header(key.replace("_", "-"), value)
+                self.end_headers()
+
+            def serve_endless_html(self):
+                self.start("text/html")
+                while True:
+                    self.wfile.write(b"<p>" + bytes(65536))
+
+            def serve_bomb_html(self):
+                self.start("text/html", Content_Encoding="gzip")
+                self.wfile.write(test.bomb)
+
+            def drip(self, kind, first=b""):
+                self.start(kind)
+                self.wfile.write(first)
+                for _ in range(200):
+                    self.wfile.write(b" ")
+                    time.sleep(0.05)
+
+            def serve_drip_html(self):
+                self.drip("text/html", b"<html>")
+
+            def serve_drip_mp4(self):
+                self.drip("video/mp4", CLIP)
+
+            def serve_drip_png(self):
+                self.drip("image/png", png(800, 600))
+
+            def serve_slowheaders_html(self):
+                self.wfile.write(b"HTTP/1.0 200 OK\r\nX-Slow: ")
+                for _ in range(200):
+                    self.wfile.write(b"a")
+                    time.sleep(0.05)
+
+            def serve_photo_png(self):
+                self.start("image/png")
+                self.wfile.write(png(800, 600) + bytes(1000))
+
+            def serve_fake_mp4(self):
+                self.start("video/mp4")
+                self.wfile.write(test.playlist.encode())
+
+            def log_message(self, *_args):
+                pass
+
+        server = LocalTCPServer(("127.0.0.2", 0), Site)
+        self.base = f"http://127.0.0.2:{server.server_address[1]}"
+        threading.Thread(target=server.serve_forever, daemon=True).start()
+        self.addCleanup(server.server_close)
+        self.addCleanup(server.shutdown)
+        patcher = patch.object(main, "_is_public_address", side_effect=lambda a: a == "127.0.0.2")
+        patcher.start()
+        self.addCleanup(patcher.stop)
+        self.folder = TemporaryDirectory(ignore_cleanup_errors=True)
+        self.addCleanup(self.folder.cleanup)
+        self.path = Path(self.folder.name)
+
+    def limited(self, seconds, call, *args):
+        """Run with a small request budget. Returns (HTTP status, seconds used)."""
+        token = main._request_budget.set(main.Budget(seconds))
+        started = time.monotonic()
+        try:
+            call(*args)
+            status = 200
+        except HTTPException as error:
+            status = error.status_code
+        except Exception as error:  # what /api/download would turn it into
+            status = main._classify_media_error(str(error)).status_code
+        finally:
+            main._request_budget.reset(token)
+        return status, time.monotonic() - started
+
+    # 1 - pages read by yt-dlp
+
+    def test_ytdlp_page_size(self):
+        with patch.object(main, "MAX_METADATA_BYTES", 1024 * 1024):
+            self.assertEqual(self.limited(20, main._extract_info, self.base + "/endless.html")[0], 413)
+
+    def test_ytdlp_compressed_page_size(self):
+        self.bomb = gzip.compress(bytes(4 * 1024 * 1024))
+        self.assertLess(len(self.bomb), 10_000)
+        with patch.object(main, "MAX_METADATA_BYTES", 1024 * 1024):
+            self.assertEqual(self.limited(20, main._extract_info, self.base + "/bomb.html")[0], 413)
+
+    def test_ytdlp_page_time(self):
+        for page in ("/drip.html", "/slowheaders.html"):
+            status, seconds = self.limited(1, main._extract_info, self.base + page)
+            self.assertEqual(status, 504, page)
+            self.assertLess(seconds, 4, page)
+
+    # 2 - ZIP
+
+    def test_zip_limit_is_for_all_photos_together(self):
+        size = len(png(800, 600)) + 1000
+        urls = {n: self.base + "/photo.png" for n in (1, 2, 3, 4, 5)}
+        with patch.object(main, "MAX_FILE_SIZE_BYTES", size * 2 + 10):
+            self.assertEqual(status_of(main._build_zip, urls, self.path / "a.zip"), 413)
+        self.assertEqual(len(self.hits), 3)  # stopped at the third, not after all five
+
+    def test_zip_fetches_repeated_photos_once(self):
+        client = TestClient(main.app)
+        client.post("/api/login", json={"password": PASSWORD})
+        entry = {"_type": "image", "url": self.base + "/photo.png", "ext": "png"}
+        with patch.object(main, "load_media", return_value={"title": "T", "entries": [entry, entry]}):
+            reply = client.get("/api/download", params={
+                "url": self.base + "/photo.png", "type": "zip", "indexes": "2,1,1,1,2,1,99"})
+        self.assertEqual(reply.status_code, 200)
+        self.assertEqual(len(self.hits), 1 + 2)  # one look at the link, then each photo once
+
+    # 3 - ffmpeg
+
+    def test_playlist_posing_as_video_is_refused(self):
+        resolved = main.Resolved(self.base + "/fake.mp4", {}, "video")
+        for kind, text in self.PLAYLISTS.items():
+            self.playlist = text.format("/etc/passwd")
+            with patch.object(main.subprocess, "run") as ffmpeg:
+                self.assertEqual(status_of(main._download_direct, resolved, self.folder.name, 128), 422, kind)
+                ffmpeg.assert_not_called()
+
+        target = self.path / "x.mp4"
+        with main.guarded_network(30), main.GuardedYoutubeDL({**main.BASE_YDL_OPTS}) as ydl:
+            info = {"url": self.base + "/fake.mp4", "id": "x", "title": "x", "ext": "mp4", "protocol": "http"}
+            self.assertEqual(status_of(ydl.dl, str(target), info), 422)
+
+    @unittest.skipUnless(shutil.which("ffmpeg"), "needs ffmpeg")
+    def test_ffmpeg_itself_refuses_playlists(self):
+        def ffmpeg(*args):
+            command = ["ffmpeg", "-nostdin", "-y", "-loglevel", "error", *args]
+            return subprocess.run(command, capture_output=True, timeout=30, cwd=self.path).returncode
+
+        self.assertEqual(ffmpeg("-f", "lavfi", "-i", "sine=duration=1", "secret.m4a"), 0)
+        self.assertTrue(main._is_media_file(self.path / "secret.m4a"))
+        self.assertEqual(ffmpeg(*main.FFMPEG_INPUT_LIMITS, "-i", "secret.m4a", "ok.mp3"), 0)
+        self.assertTrue(main._is_media_file(self.path / "ok.mp3"))
+
+        (self.path / "evil.mp4").write_text(self.PLAYLISTS["concat"].format("secret.m4a"))
+        # Proves the attack is real without the limits, then that they stop it.
+        self.assertEqual(ffmpeg("-i", "evil.mp4", "leak.mp3"), 0)
+        self.assertNotEqual(ffmpeg(*main.FFMPEG_INPUT_LIMITS, "-i", "evil.mp4", "leak2.mp3"), 0)
+
+    # 4 - total deadline
+
+    def test_dripping_downloads_are_cut_off(self):
+        for call, args in (
+            (main._fetch_file, (self.base + "/drip.mp4", self.path / "a.mp4")),
+            (main._fetch_image, (self.base + "/drip.png", self.path, "b")),
+            (main._download_media, (self.base + "/drip.mp4", "best", self.folder.name)),
+        ):
+            status, seconds = self.limited(1.5, call, *args)
+            self.assertEqual(status, 504, call.__name__)
+            self.assertLess(seconds, 5, call.__name__)
+
+    def test_deadline_is_shared_by_the_whole_request(self):
+        urls = {n: self.base + "/drip.png" for n in range(1, 6)}
+        status, seconds = self.limited(1.5, main._build_zip, urls, self.path / "z.zip")
+        self.assertEqual(status, 504)
+        self.assertLess(seconds, 4)
+        self.assertEqual(len(self.hits), 1)
 
 
 class ExtractorTests(unittest.TestCase):
@@ -318,7 +511,7 @@ class ExtractorTests(unittest.TestCase):
         self.assertEqual(main._classify_media_error("Sign in to confirm you're not a bot").status_code, 429)
 
     def test_short_link_extractors_are_off(self):
-        with yt_dlp.YoutubeDL({**main.BASE_YDL_OPTS}) as ydl:
+        with main.GuardedYoutubeDL({**main.BASE_YDL_OPTS}) as ydl:
             names = {ie.IE_NAME.lower() for ie in ydl._ies.values()}
         self.assertFalse(names & main._SHORT_LINK_EXTRACTORS)
         self.assertLessEqual({"generic", "youtube", "linkedin", "reddit"}, names)
