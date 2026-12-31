@@ -4,11 +4,11 @@
  * Renders the resolved media. It switches cleanly on `media.type`:
  *
  *   type === "video"    -> VideoPreview
- *       Glass card with poster, title, creator + stats, duration badge, a
- *       zoom/play preview modal, a "Download Cover Thumbnail (JPG)" action,
- *       a "Copy Title" action, and four download rows
- *       (1080p MP4 / 720p MP4 / 480p MP4 / MP3 Audio) each with its own
- *       independent simulated progress bar. The MP3 row carries a bitrate
+ *       Glass card with the poster on one side and, right next to it, the
+ *       title (clamped to 3 lines) and the download rows, so the MP4 buttons
+ *       are visible however long the caption is. Each row has its own
+ *       progress bar. The cover thumbnail and "Copy Caption" are secondary
+ *       and sit under the poster, or last on a phone. The MP3 row carries a bitrate
  *       selector (320 / 192 / 128 kbps).
  *
  *   type === "carousel" -> CarouselPreview
@@ -29,7 +29,7 @@
 
 "use client";
 
-import { useState } from "react";
+import { useEffect, useRef, useState } from "react";
 import {
   CalendarDays,
   CheckSquare,
@@ -45,6 +45,7 @@ import {
   Music4,
   Play,
   Square,
+  TriangleAlert,
 } from "lucide-react";
 import {
   AUDIO_QUALITIES,
@@ -92,30 +93,54 @@ interface MediaPreviewProps {
 }
 
 /* ========================================================================== */
-/* Shared header: platform pill, title, creator, stats and copy action         */
+/* Shared header: platform pill, title, creator and stats                      */
 /* ========================================================================== */
 
-function MediaHeader({
-  media,
-  onNotify,
-}: {
-  media: MediaItem;
-  onNotify: MediaPreviewProps["onNotify"];
-}) {
-  /**
-   * Copy the post caption / title. copyText() never throws - it returns a
-   * boolean - so the toast always tells the truth about what happened.
-   */
-  const handleCopyTitle = async () => {
-    const ok = await copyText(media.title);
-    onNotify(
-      ok
-        ? "Caption copied to your clipboard."
-        : "Your browser blocked clipboard access.",
-      ok ? "success" : "error",
-    );
-  };
+/**
+ * Social posts often use the whole caption as their title. Show three lines,
+ * plus a toggle when there is more.
+ */
+function ClampedTitle({ text }: { text: string }) {
+  const ref = useRef<HTMLHeadingElement>(null);
+  const [expanded, setExpanded] = useState(false);
+  const [overflows, setOverflows] = useState(false);
 
+  /* Whether it fits depends on the width, so measure again on every resize. */
+  useEffect(() => {
+    const heading = ref.current;
+    if (!heading || expanded) return; // expanded text always "fits"
+    const observer = new ResizeObserver(() =>
+      setOverflows(heading.scrollHeight > heading.clientHeight + 1),
+    );
+    observer.observe(heading);
+    return () => observer.disconnect();
+  }, [expanded]);
+
+  return (
+    <div className="mt-3">
+      <h3
+        ref={ref}
+        className={`break-words text-base font-semibold leading-snug text-white sm:text-lg ${
+          expanded ? "" : "line-clamp-3"
+        }`}
+      >
+        {text}
+      </h3>
+      {overflows && (
+        <button
+          type="button"
+          onClick={() => setExpanded((open) => !open)}
+          aria-expanded={expanded}
+          className="mt-1 text-xs font-medium text-cyan-300 transition-colors hover:text-cyan-200"
+        >
+          {expanded ? "Show less" : "Show more"}
+        </button>
+      )}
+    </div>
+  );
+}
+
+function MediaHeader({ media }: { media: MediaItem }) {
   return (
     <div className="min-w-0">
       <span
@@ -125,9 +150,8 @@ function MediaHeader({
         {media.platform.name}
       </span>
 
-      <h3 className="mt-3 text-base font-semibold leading-snug text-white sm:text-lg">
-        {media.title}
-      </h3>
+      {/* The key starts a new post collapsed. */}
+      <ClampedTitle key={media.sourceUrl} text={media.title} />
 
       <p className="mt-1.5 text-sm text-slate-400">
         {media.author}{" "}
@@ -155,12 +179,39 @@ function MediaHeader({
           </span>
         )}
       </div>
+    </div>
+  );
+}
 
+/** Copy the caption, and the exact link that was resolved. */
+function MediaActions({
+  media,
+  onNotify,
+}: {
+  media: MediaItem;
+  onNotify: MediaPreviewProps["onNotify"];
+}) {
+  /**
+   * Copy the post caption / title. copyText() never throws - it returns a
+   * boolean - so the toast always tells the truth about what happened.
+   */
+  const handleCopyTitle = async () => {
+    const ok = await copyText(media.title);
+    onNotify(
+      ok
+        ? "Caption copied to your clipboard."
+        : "Your browser blocked clipboard access.",
+      ok ? "success" : "error",
+    );
+  };
+
+  return (
+    <div className="min-w-0">
       {/* Copy the caption / title. */}
       <button
         type="button"
         onClick={handleCopyTitle}
-        className="glass-interactive mt-4 inline-flex items-center gap-2 px-3 py-2 text-xs font-medium text-slate-100"
+        className="glass-interactive inline-flex items-center gap-2 px-3 py-2 text-xs font-medium text-slate-100"
       >
         <Copy className="h-3.5 w-3.5 text-cyan-300" />
         Copy Post Caption
@@ -276,11 +327,12 @@ function VideoPreview({
   };
 
   const coverJob = getJob("cover-thumbnail");
+  const hasVideo = media.formats.some((format) => format.kind === "video");
 
   return (
     <>
       <article className="glass-strong reveal overflow-hidden">
-        <div className="grid gap-5 p-4 sm:p-6 lg:grid-cols-[minmax(0,1.1fr)_minmax(0,1fr)] lg:gap-7">
+        <div className="grid gap-5 p-4 sm:p-6 lg:grid-cols-2 lg:grid-rows-[auto_1fr] lg:gap-x-7">
           {/* ---------------- Poster + play/zoom ---------------- */}
           <div className="min-w-0">
             <button
@@ -320,9 +372,137 @@ function VideoPreview({
                 Zoom preview
               </span>
             </button>
+          </div>
 
+          {/* ---------------- Title + the download rows ---------------- */}
+          <div className="min-w-0 lg:row-span-2">
+            <MediaHeader media={media} />
+
+            <h4 className="mt-5 text-xs font-semibold uppercase tracking-[0.16em] text-slate-400">
+              Download options
+            </h4>
+
+            {!hasVideo && (
+              <div
+                role="alert"
+                className="mt-3 flex items-start gap-2.5 rounded-xl border border-amber-300/30 bg-amber-400/10 p-3.5 text-sm leading-relaxed text-amber-100"
+              >
+                <TriangleAlert className="mt-0.5 h-4 w-4 shrink-0 text-amber-300" />
+                <div className="min-w-0">
+                  <p className="font-semibold">No video download for this link</p>
+                  <p className="mt-0.5 text-xs text-amber-100/80">
+                    {media.formatsNote ||
+                      "The site returned no video file. The post may be private, live, removed, or limited to signed-in users."}
+                  </p>
+                </div>
+              </div>
+            )}
+
+            <div className="mt-3 grid gap-2 sm:grid-cols-2 lg:grid-cols-1">
+              {media.formats.map((format) => {
+                const isAudio = format.kind === "audio";
+                const key = isAudio
+                  ? `${format.id}:${audioQuality.id}`
+                  : format.id;
+                const job = getJob(key);
+                const sizeLabel = isAudio
+                  ? audioQuality.sizeLabel
+                  : format.sizeLabel;
+                const quality = isAudio ? audioQuality.label : format.quality;
+
+                return (
+                  <div
+                    key={format.id}
+                    className={`glass min-w-0 px-3 py-2.5 ${isAudio ? "sm:col-span-2 lg:col-span-1" : ""}`}
+                  >
+                    <div className="flex items-center justify-between gap-3">
+                      <div className="flex min-w-0 items-center gap-2.5">
+                        <span
+                          className={`grid h-9 w-9 shrink-0 place-items-center rounded-xl border border-white/12 ${
+                            isAudio ? "bg-purple-500/15" : "bg-cyan-400/12"
+                          }`}
+                        >
+                          {isAudio ? (
+                            <Music4 className="h-4 w-4 text-purple-300" />
+                          ) : (
+                            <Film className="h-4 w-4 text-cyan-300" />
+                          )}
+                        </span>
+                        <div className="min-w-0">
+                          <p className="truncate text-sm font-semibold text-white">
+                            {format.label}
+                          </p>
+                          <p className="text-[11px] text-slate-400">
+                            {quality} &middot; {sizeLabel}
+                          </p>
+                        </div>
+                      </div>
+
+                      <button
+                        type="button"
+                        onClick={() => handleDownload(format)}
+                        disabled={
+                          job.phase === "preparing" || job.phase === "downloading"
+                        }
+                        aria-label={`Download ${format.label}`}
+                        className="btn-glow flex shrink-0 items-center gap-1.5 rounded-lg px-3 py-2 text-xs"
+                      >
+                        <Download className="h-3.5 w-3.5" strokeWidth={2.5} />
+                        Get
+                      </button>
+                    </div>
+
+                    {/* ---- Audio bitrate selector (MP3 row only) ---- */}
+                    {isAudio && (
+                      <div
+                        className="mt-3 flex items-center gap-1.5"
+                        role="group"
+                        aria-label="Audio quality"
+                      >
+                        {AUDIO_QUALITIES.map((option) => {
+                          const active = option.id === audioQuality.id;
+                          return (
+                            <button
+                              key={option.id}
+                              type="button"
+                              onClick={() => setAudioQuality(option)}
+                              aria-pressed={active}
+                              className={`flex-1 rounded-lg border px-2 py-1.5 text-[10px] font-semibold transition-all duration-200 sm:text-[11px] ${
+                                active
+                                  ? "border-transparent text-[#05070f]"
+                                  : "border-white/12 bg-white/5 text-slate-300 hover:bg-white/10 hover:text-white"
+                              }`}
+                              style={
+                                active
+                                  ? {
+                                      backgroundImage:
+                                        "linear-gradient(100deg, var(--color-prism-cyan), var(--color-prism-indigo))",
+                                    }
+                                  : undefined
+                              }
+                            >
+                              {option.label}
+                            </button>
+                          );
+                        })}
+                      </div>
+                    )}
+
+                    {/* Each format owns an independent progress bar. */}
+                    <ProgressBar
+                      job={job}
+                      label={isAudio ? `MP3 ${audioQuality.label}` : format.label}
+                    />
+                  </div>
+                );
+              })}
+            </div>
+          </div>
+
+          {/* ---------------- Secondary: cover image, caption, link ------- */}
+          <div className="min-w-0 border-t border-white/10 pt-4">
             {/* ---- Download Cover Thumbnail (JPG) ---- */}
-            <div className="mt-3">
+            <div>
               {/* Nothing to save when the source publishes no poster. */}
               {media.thumbnail && (
                 <button
@@ -340,123 +520,19 @@ function VideoPreview({
               )}
               <ProgressBar job={coverJob} label="Cover thumbnail" />
             </div>
+            <div className="mt-3">
+              <MediaActions media={media} onNotify={onNotify} />
+            </div>
           </div>
-
-          {/* ---------------- Meta ---------------- */}
-          <MediaHeader media={media} onNotify={onNotify} />
         </div>
 
         <div className="glass-rule mx-4 sm:mx-6" />
 
-        {/* ---------------- Download options ---------------- */}
-        <div className="p-4 sm:p-6">
-          <h4 className="text-xs font-semibold uppercase tracking-[0.16em] text-slate-400">
-            Download options
-          </h4>
-
-          <div className="mt-4 grid gap-3 sm:grid-cols-2">
-            {media.formats.map((format) => {
-              const isAudio = format.kind === "audio";
-              const key = isAudio
-                ? `${format.id}:${audioQuality.id}`
-                : format.id;
-              const job = getJob(key);
-              const sizeLabel = isAudio
-                ? audioQuality.sizeLabel
-                : format.sizeLabel;
-              const quality = isAudio ? audioQuality.label : format.quality;
-
-              return (
-                <div key={format.id} className="glass min-w-0 p-3.5">
-                  <div className="flex items-center justify-between gap-3">
-                    <div className="flex min-w-0 items-center gap-2.5">
-                      <span
-                        className={`grid h-9 w-9 shrink-0 place-items-center rounded-xl border border-white/12 ${
-                          isAudio ? "bg-purple-500/15" : "bg-cyan-400/12"
-                        }`}
-                      >
-                        {isAudio ? (
-                          <Music4 className="h-4 w-4 text-purple-300" />
-                        ) : (
-                          <Film className="h-4 w-4 text-cyan-300" />
-                        )}
-                      </span>
-                      <div className="min-w-0">
-                        <p className="truncate text-sm font-semibold text-white">
-                          {format.label}
-                        </p>
-                        <p className="text-[11px] text-slate-400">
-                          {quality} &middot; {sizeLabel}
-                        </p>
-                      </div>
-                    </div>
-
-                    <button
-                      type="button"
-                      onClick={() => handleDownload(format)}
-                      disabled={
-                        job.phase === "preparing" || job.phase === "downloading"
-                      }
-                      aria-label={`Download ${format.label}`}
-                      className="btn-glow flex shrink-0 items-center gap-1.5 rounded-lg px-3 py-2 text-xs"
-                    >
-                      <Download className="h-3.5 w-3.5" strokeWidth={2.5} />
-                      Get
-                    </button>
-                  </div>
-
-                  {/* ---- Audio bitrate selector (MP3 row only) ---- */}
-                  {isAudio && (
-                    <div
-                      className="mt-3 flex items-center gap-1.5"
-                      role="group"
-                      aria-label="Audio quality"
-                    >
-                      {AUDIO_QUALITIES.map((option) => {
-                        const active = option.id === audioQuality.id;
-                        return (
-                          <button
-                            key={option.id}
-                            type="button"
-                            onClick={() => setAudioQuality(option)}
-                            aria-pressed={active}
-                            className={`flex-1 rounded-lg border px-2 py-1.5 text-[10px] font-semibold transition-all duration-200 sm:text-[11px] ${
-                              active
-                                ? "border-transparent text-[#05070f]"
-                                : "border-white/12 bg-white/5 text-slate-300 hover:bg-white/10 hover:text-white"
-                            }`}
-                            style={
-                              active
-                                ? {
-                                    backgroundImage:
-                                      "linear-gradient(100deg, var(--color-prism-cyan), var(--color-prism-indigo))",
-                                  }
-                                : undefined
-                            }
-                          >
-                            {option.label}
-                          </button>
-                        );
-                      })}
-                    </div>
-                  )}
-
-                  {/* Each format owns an independent progress bar. */}
-                  <ProgressBar
-                    job={job}
-                    label={isAudio ? `MP3 ${audioQuality.label}` : format.label}
-                  />
-                </div>
-              );
-            })}
-          </div>
-
-          <p className="mt-4 text-[11px] leading-relaxed text-slate-500">
-            {isLive
-              ? "Files come from the backend and are saved by your browser."
-              : "Demo mode: video and audio progress bars are simulated and no media file leaves your browser. The cover thumbnail is the exception - it is generated locally and saved for real. Connect the FastAPI / yt-dlp backend described in README.md to make the rest real."}
-          </p>
-        </div>
+        <p className="px-4 py-4 text-[11px] leading-relaxed text-slate-500 sm:px-6">
+          {isLive
+            ? "Files come from the backend and are saved by your browser."
+            : "Demo mode: video and audio progress bars are simulated and no media file leaves your browser. The cover thumbnail is the exception - it is generated locally and saved for real. Connect the FastAPI / yt-dlp backend described in README.md to make the rest real."}
+        </p>
       </article>
 
       {/* ---------------- Zoom / play modal ---------------- */}
@@ -626,7 +702,10 @@ function CarouselPreview({
       <article className="glass-strong reveal overflow-hidden">
         {/* ---------------- Meta ---------------- */}
         <div className="p-4 sm:p-6">
-          <MediaHeader media={media} onNotify={onNotify} />
+          <MediaHeader media={media} />
+          <div className="mt-4">
+            <MediaActions media={media} onNotify={onNotify} />
+          </div>
         </div>
 
         <div className="glass-rule mx-4 sm:mx-6" />
@@ -882,8 +961,19 @@ export default function MediaPreview({
   onDownloadComplete,
   apiMode,
 }: MediaPreviewProps) {
+  const sectionRef = useRef<HTMLElement>(null);
+
+  /* The paste box above can fill the screen on its own, so bring each new
+     result up to just below the navbar. */
+  useEffect(() => {
+    sectionRef.current?.scrollIntoView({ behavior: "smooth", block: "start" });
+  }, [media]);
+
   return (
-    <section className="mx-auto w-full max-w-4xl px-4 sm:px-6">
+    <section
+      ref={sectionRef}
+      className="mx-auto w-full max-w-4xl px-4 sm:px-6"
+    >
       {media.type === "video" ? (
         <VideoPreview
           media={media}

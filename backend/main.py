@@ -917,6 +917,12 @@ def _classify_media_error(message: str) -> HTTPException:
             detail="That post is private or needs a sign-in, so it cannot be fetched.",
         )
 
+    if "requested format is not available" in lowered:
+        return HTTPException(
+            status_code=422,
+            detail="The site no longer offers that quality. Fetch the link again and pick another.",
+        )
+
     if "not available" in lowered or "removed" in lowered or "404" in lowered:
         return HTTPException(
             status_code=422,
@@ -1296,7 +1302,10 @@ async def extract(payload: ExtractRequest) -> dict[str, Any]:
 
     try:
         return build_media_item(
-            info, info.get("_source_url", resolved.url), resolved.platform
+            info,
+            info.get("_source_url", resolved.url),
+            resolved.platform,
+            can_merge=ffmpeg_available(),
         )
     except ValueError as error:
         raise HTTPException(status_code=422, detail=str(error))

@@ -253,8 +253,8 @@ Set `APP_PASSWORD` in the Vercel project's environment variables before
 deploying. Without it the API refuses every request except `/api/health`. Never
 use a `NEXT_PUBLIC_` name for it: those are published to the browser.
 
-The Vercel runtime has no ffmpeg, so MP3 conversion returns `503` there and video
-falls back to the best single-file stream.
+The Vercel runtime has no ffmpeg, so MP3 conversion returns `503` there and only
+video files that already include sound are offered (Facebook HD / SD, for example).
 
 ### What runs where
 

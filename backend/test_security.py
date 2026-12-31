@@ -598,6 +598,58 @@ class ResourceLimitTests(unittest.TestCase):
         self.assertEqual(len(self.hits), 1)
 
 
+class VideoFormatTests(unittest.TestCase):
+    """Every offered MP4 row must match something yt-dlp can really download."""
+
+    SD = {"format_id": "sd", "ext": "mp4", "url": "https://x/sd", "protocol": "https"}
+    HD = {"format_id": "hd", "ext": "mp4", "url": "https://x/hd", "protocol": "https"}
+    SOUND = {"format_id": "1a", "ext": "m4a", "url": "https://x/a", "protocol": "https",
+             "vcodec": "none", "acodec": "mp4a.40.5"}
+    PICTURE = {"format_id": "2v", "ext": "mp4", "url": "https://x/v", "protocol": "https",
+               "width": 1280, "height": 720, "vcodec": "vp09", "acodec": "none"}
+
+    def rows(self, formats, can_merge):
+        """The MP4 labels, after checking what each row would download."""
+        info = {"title": "T", "duration": 9, "formats": formats}
+        item = main.build_media_item(info, "", {}, can_merge)
+        videos = [row for row in item["formats"] if row["kind"] == "video"]
+        self.assertEqual(bool(item["formatsNote"]), not videos)
+
+        picked = {}
+        with main.GuardedYoutubeDL({**main.BASE_YDL_OPTS}) as ydl:
+            for row in videos:
+                self.assertTrue(main.is_issued_selector(row["id"]), row["id"])
+                selector = row["id"]
+                if not can_merge:  # what _download_media does without ffmpeg
+                    selector = "/".join(b for b in selector.split("/") if "+" not in b)
+                match = list(ydl.build_format_selector(selector)({
+                    "formats": [dict(f) for f in formats],
+                    "has_merged_format": True, "incomplete_formats": False}))
+                self.assertEqual(len(match), 1, row["label"])
+                picked[row["label"]] = match[0]["format_id"]
+        return picked
+
+    def test_facebook_with_ffmpeg(self):
+        rows = self.rows([self.SOUND, self.SD, self.HD, self.PICTURE], True)
+        self.assertEqual(rows, {"720p MP4": "2v+1a", "HD MP4": "hd", "SD MP4": "sd"})
+
+    def test_facebook_without_ffmpeg(self):
+        rows = self.rows([self.SOUND, self.SD, self.HD, self.PICTURE], False)
+        self.assertEqual(rows, {"HD MP4": "hd", "SD MP4": "sd"})
+
+    def test_facebook_reel_without_a_sound_file(self):
+        for can_merge in (True, False):
+            rows = self.rows([self.SD, self.HD, self.PICTURE], can_merge)
+            self.assertEqual(rows, {"HD MP4": "hd", "SD MP4": "sd"})
+
+    def test_separate_files_without_ffmpeg_are_explained(self):
+        formats = [self.SOUND, self.PICTURE]
+        self.assertEqual(self.rows(formats, True), {"720p MP4": "2v+1a"})
+        self.assertEqual(self.rows(formats, False), {})
+        item = main.build_media_item({"title": "T", "formats": formats}, "", {}, False)
+        self.assertIn("ffmpeg", item["formatsNote"])
+
+
 class ExtractorTests(unittest.TestCase):
     def test_stock_advice_is_not_a_bot_check(self):
         advice = "; please report this issue on  https://x . Confirm you are on the latest version"

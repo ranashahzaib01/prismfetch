@@ -123,6 +123,8 @@ export interface VideoMedia extends MediaBase {
   /** Pre-formatted runtime, e.g. "12:48". */
   durationLabel: string;
   formats: VideoFormat[];
+  /** Why `formats` has no video row, when it has none. */
+  formatsNote?: string;
 }
 
 /** A photo post / carousel with one or more images. */

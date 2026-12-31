@@ -74,7 +74,7 @@ restart uvicorn.
 | ffmpeg | What works |
 |---|---|
 | Installed | Every resolution, merged correctly, plus MP3 at 320/192/128 kbps |
-| Missing | Video still downloads — the selector drops merge-only branches and falls back to the best single progressive stream. MP3 returns a clear `503` telling you how to install ffmpeg. |
+| Missing | Only files that already hold picture and sound are listed (for example Facebook HD / SD, or YouTube 360p), each labelled with its real quality. A site that only has separate files gets a message instead of a button. MP3 returns a clear `503` telling you how to install ffmpeg. |
 
 Check what the server sees at any time:
 

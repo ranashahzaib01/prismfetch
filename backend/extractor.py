@@ -182,6 +182,27 @@ def _rung_selector(dimension: str, height: int, silent: bool) -> str:
     )
 
 
+#: Combined files that a site names instead of giving a resolution. Facebook is
+#: the main one: `hd` and `sd`, each a complete MP4 with picture and sound.
+NAMED_QUALITIES = ("hd", "sd")
+
+NEEDS_FFMPEG_NOTE = (
+    "This site only publishes the picture and the sound as separate files. "
+    "Joining them needs ffmpeg, which is not installed on this server."
+)
+AUDIO_ONLY_NOTE = "The site published no video for this link, only sound."
+
+
+def _named_selector(name: str) -> str:
+    """The yt-dlp selector for a NAMED_QUALITIES file. `best` = has both tracks."""
+    return f"best[format_id*={name}][ext=mp4]/best[format_id*={name}]/best"
+
+
+def _is_named(fmt: dict[str, Any], name: str) -> bool:
+    """True for ids like "hd", "hd-1" and "progressive_hd_src"."""
+    return name in re.split(r"[-_]", str(fmt.get("format_id") or "").lower())
+
+
 def is_issued_selector(format_id: str) -> bool:
     """
     True only for a selector this module could have produced.
@@ -189,7 +210,7 @@ def is_issued_selector(format_id: str) -> bool:
     The id comes back from the browser, and yt-dlp's selector language can ask
     for far more than one video ("all", "mergeall", "137,136,135").
     """
-    if format_id == BEST_SELECTOR:
+    if format_id == BEST_SELECTOR or format_id in map(_named_selector, NAMED_QUALITIES):
         return True
     match = re.match(r"bestvideo\[(width|height)<=([0-9]{1,5})\]", format_id)
     return match is not None and format_id in (
@@ -198,9 +219,15 @@ def is_issued_selector(format_id: str) -> bool:
     )
 
 
-def build_video_formats(info: dict[str, Any]) -> list[dict[str, Any]]:
+def build_video_formats(
+    info: dict[str, Any], can_merge: bool = True
+) -> list[dict[str, Any]]:
     """
-    Produce the `formats[]` array: up to three MP4 rows plus one MP3 row.
+    Produce the `formats[]` array: the MP4 rows plus one MP3 row.
+
+    `can_merge` says whether ffmpeg is there to join separate picture and sound
+    files. Without it, only files that already hold both are offered, so that
+    every row works and is labelled with the quality it really delivers.
 
     IMPORTANT - what goes in `VideoFormat.id`:
         It is a yt-dlp FORMAT SELECTOR string, not a raw format id such as
@@ -216,12 +243,24 @@ def build_video_formats(info: dict[str, Any]) -> list[dict[str, Any]]:
     )
     audio_size = _best_audio_size(raw_formats)
 
-    video_formats = [
-        f for f in raw_formats if f.get("vcodec") not in (None, "none")
-    ]
     # Every format says "no audio track": a silent clip, so there is no MP3 to
     # offer and the merge selectors need a video-only fallback.
     silent = bool(raw_formats) and all(f.get("acodec") == "none" for f in raw_formats)
+
+    # A picture-only file is usable when there is sound to join it with. (A
+    # missing codec means "unknown", which yt-dlp also treats as both tracks.)
+    has_audio_file = any(
+        f.get("vcodec") == "none" and f.get("acodec") != "none" for f in raw_formats
+    )
+    combined_formats = [
+        f for f in raw_formats if _may_have_video(f) and f.get("acodec") != "none"
+    ]
+    video_formats = [
+        f
+        for f in raw_formats
+        if _may_have_video(f)
+        and (f.get("acodec") != "none" or silent or (can_merge and has_audio_file))
+    ]
 
     # Which dimension a yt-dlp selector must constrain. For landscape video
     # that is `height`; for portrait video (TikTok, Reels, Shorts) the short
@@ -276,9 +315,24 @@ def build_video_formats(info: dict[str, Any]) -> list[dict[str, Any]]:
             }
         )
 
+    # Files named "hd" / "sd" have no resolution, so no row above covers them.
+    for name in NAMED_QUALITIES:
+        named = [f for f in combined_formats if not _short_side(f) and _is_named(f, name)]
+        if named:
+            results.append(
+                {
+                    "id": _named_selector(name),
+                    "label": f"{name.upper()} MP4",
+                    "quality": "High definition" if name == "hd" else "Standard definition",
+                    "container": "mp4",
+                    "sizeLabel": human_size(max(_format_size(f) or 0 for f in named)),
+                    "kind": "video",
+                }
+            )
+
     # Many smaller sites publish one file and no resolution at all.
-    if not results and any(_may_have_video(f) for f in raw_formats):
-        size = max((_format_size(f) or 0 for f in raw_formats), default=0)
+    if not results and video_formats:
+        size = max((_format_size(f) or 0 for f in video_formats), default=0)
         results.append(
             {
                 "id": BEST_SELECTOR,
@@ -463,6 +517,7 @@ def build_media_item(
     info: dict[str, Any],
     source_url: str,
     platform: dict[str, Any],
+    can_merge: bool = True,
 ) -> dict[str, Any]:
     """
     Map a yt-dlp `info` dict onto the frontend's `MediaItem` union.
@@ -508,11 +563,17 @@ def build_media_item(
     if info.get("_direct_video"):
         formats = build_direct_formats(info.get("filesize"), info["ext"])
     else:
-        formats = build_video_formats(info)
+        formats = build_video_formats(info, can_merge)
 
-    # Only the MP3 row (or nothing): no video stream was found at all.
-    if not any(row["kind"] == "video" for row in formats) and not info.get("duration"):
-        raise ValueError("No downloadable video or audio stream was found.")
+    # Only the MP3 row (or nothing): tell the UI why there is no video button.
+    note = ""
+    if not any(row["kind"] == "video" for row in formats):
+        if any(_may_have_video(f) for f in info.get("formats") or []):
+            note = NEEDS_FFMPEG_NOTE
+        elif info.get("duration"):
+            note = AUDIO_ONLY_NOTE
+        else:
+            raise ValueError("No downloadable video or audio stream was found.")
 
     author, handle = _author(info)
     return {
@@ -527,4 +588,5 @@ def build_media_item(
         "thumbnail": _best_thumbnail(info),
         "durationLabel": duration_label(info.get("duration")),
         "formats": formats,
+        "formatsNote": note,
     }
