@@ -219,13 +219,24 @@ Copy-Item .env.local.example .env.local
 NEXT_PUBLIC_API_URL=http://localhost:8000
 ```
 
-With no `.env.local` the frontend already looks at `http://localhost:8000`, so
+With no `.env.local`, `npm run dev` already looks at `http://localhost:8000`, so
 this file is only needed when the backend runs on another host or port. If you
 change it, add the frontend's origin to `ALLOWED_ORIGINS` in `backend/.env` too,
 or the browser will block the calls.
 
 `NEXT_PUBLIC_` is required: Next.js only exposes variables to browser code when
 the name carries that prefix, and this URL is read in the browser.
+
+### Deploying to Vercel
+
+`vercel.json` deploys both halves as one project with Vercel Services: Next.js at
+`/` and FastAPI (`backend/main.py`) at `/api/*`. Leave `NEXT_PUBLIC_API_URL`
+unset so production builds call their own domain. This also applies to a local
+`npm run build` + `npm start`: set the variable before building if you want that
+to reach `http://localhost:8000`.
+
+The Vercel runtime has no ffmpeg, so MP3 conversion returns `503` there and video
+falls back to the best single-file stream.
 
 ### What runs where
 

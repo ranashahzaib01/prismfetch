@@ -46,7 +46,7 @@ import {
   X,
   XCircle,
 } from "lucide-react";
-import { API_BASE, type ApiMode, type BackendHealth } from "@/lib/api";
+import { API_LABEL, type ApiMode, type BackendHealth } from "@/lib/api";
 import {
   SAMPLE_BATCH_URLS,
   SUPPORTED_PLATFORMS,
@@ -304,12 +304,12 @@ export default function DownloaderBox({
               className="glass inline-flex shrink-0 items-center gap-1.5 px-2.5 py-1.5 text-[11px] font-medium"
               title={
                 apiMode === "live"
-                  ? `Connected to ${API_BASE} - yt-dlp ${health?.ytdlp_version ?? "?"}` +
+                  ? `Connected to ${API_LABEL} - yt-dlp ${health?.ytdlp_version ?? "?"}` +
                     (health?.ffmpeg_available
                       ? ", ffmpeg available"
                       : ", ffmpeg missing (no MP3)")
                   : apiMode === "demo"
-                    ? `No backend at ${API_BASE}. Previews and progress bars are simulated.`
+                    ? `No backend at ${API_LABEL}. Previews and progress bars are simulated.`
                     : "Checking for the backend..."
               }
             >

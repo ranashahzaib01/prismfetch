@@ -33,19 +33,32 @@ import type { MediaItem } from "@/data/mockMedia";
 /**
  * Where the FastAPI service lives.
  *
- * Read from NEXT_PUBLIC_API_URL at build time, defaulting to the port the
- * backend README tells you to use - so a fresh clone works with no .env.local
- * at all, and falls back to Demo Mode when nothing is listening.
+ * NEXT_PUBLIC_API_URL wins when it is set (it is inlined at build time).
+ * Otherwise:
+ *   `next dev`        -> http://localhost:8000, so a fresh clone works with no
+ *                        .env.local and drops to Demo Mode if nothing listens.
+ *   production build  -> "" (same domain). vercel.json routes /api/* to the
+ *                        FastAPI service, so requests are plain /api/... paths.
  *
  * Any trailing slash is stripped so `${API_BASE}/api/health` can never produce
  * a double slash.
  */
 export const API_BASE: string = (
-  process.env.NEXT_PUBLIC_API_URL ?? "http://localhost:8000"
+  process.env.NEXT_PUBLIC_API_URL ||
+  (process.env.NODE_ENV === "development" ? "http://localhost:8000" : "")
 ).replace(/\/+$/, "");
 
-/** How long to wait for /api/health before deciding the backend is offline. */
-const HEALTH_TIMEOUT_MS = 2500;
+/** API_BASE for display: same-domain mode has no URL of its own to show. */
+export const API_LABEL: string = API_BASE || "this site";
+
+/**
+ * How long to wait for /api/health before deciding the backend is offline.
+ *
+ * Longer in production: a serverless cold start has to import yt-dlp first,
+ * which alone can take about 3s. Giving up early would show Demo Mode on a
+ * working site.
+ */
+const HEALTH_TIMEOUT_MS = process.env.NODE_ENV === "development" ? 2500 : 15_000;
 
 /**
  * How long to wait for an extraction.
