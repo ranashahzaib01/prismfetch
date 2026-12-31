@@ -34,7 +34,6 @@ import {
   CheckCircle2,
   ClipboardPaste,
   FlaskConical,
-  Globe,
   Images,
   Layers,
   Link2,
@@ -47,6 +46,7 @@ import {
   X,
   XCircle,
 } from "lucide-react";
+import PlatformIcon from "@/components/PlatformIcon";
 import { API_LABEL, type ApiMode, type BackendHealth } from "@/lib/api";
 import {
   SAMPLE_BATCH_URLS,
@@ -385,7 +385,7 @@ export default function DownloaderBox({
                     className={`hidden shrink-0 items-center gap-1.5 rounded-full border border-white/15 bg-gradient-to-r px-2.5 py-1 text-[11px] font-semibold text-white sm:inline-flex ${detected.accent}`}
                     title={`Detected platform: ${detected.name}`}
                   >
-                    <Sparkles className="h-3 w-3" />
+                    <PlatformIcon id={detected.id} className="h-3 w-3" />
                     {detected.name}
                   </span>
                 )}
@@ -439,7 +439,10 @@ export default function DownloaderBox({
             {/* ---- Any other site: named by its domain, on every screen size ---- */}
             {detected?.id === "web" && (
               <p className="mt-3 flex min-w-0 items-center gap-2 text-xs text-slate-400">
-                <Globe className="h-3.5 w-3.5 shrink-0 text-teal-300" />
+                <PlatformIcon
+                  id="web"
+                  className="h-3.5 w-3.5 shrink-0 text-teal-300"
+                />
                 <span className="min-w-0 break-words">
                   <span className="font-semibold text-white">
                     {detected.name}
@@ -454,7 +457,7 @@ export default function DownloaderBox({
                 <span
                   className={`inline-flex items-center gap-1 rounded-full border border-white/15 bg-gradient-to-r px-2 py-0.5 text-[11px] font-semibold text-white ${detected.accent}`}
                 >
-                  <Sparkles className="h-3 w-3" />
+                  <PlatformIcon id={detected.id} className="h-3 w-3" />
                   {detected.name}
                 </span>
                 detected
@@ -655,9 +658,13 @@ export default function DownloaderBox({
                   }`}
                 >
                   <span
-                    className={`h-2.5 w-2.5 rounded-full bg-gradient-to-br ${platform.accent}`}
-                    aria-hidden="true"
-                  />
+                    className={`grid h-5 w-5 shrink-0 place-items-center rounded-md bg-gradient-to-br ${platform.accent}`}
+                  >
+                    <PlatformIcon
+                      id={platform.id}
+                      className="h-3 w-3 text-white"
+                    />
+                  </span>
                   {platform.name}
                 </button>
               );
@@ -676,7 +683,9 @@ export default function DownloaderBox({
                   : ""
               }`}
             >
-              <Globe className="h-3.5 w-3.5 text-teal-300" aria-hidden="true" />
+              <span className="grid h-5 w-5 shrink-0 place-items-center rounded-md bg-gradient-to-br from-teal-400/80 to-indigo-500/80">
+                <PlatformIcon id="web" className="h-3 w-3 text-white" />
+              </span>
               + Any Web Link
             </button>
           </div>

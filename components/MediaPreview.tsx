@@ -40,7 +40,6 @@ import {
   FileArchive,
   Film,
   Heart,
-  Image as ImageIcon,
   ImageDown,
   Maximize2,
   Music4,
@@ -57,6 +56,7 @@ import {
   type VideoMedia,
   thumbnailFor,
 } from "@/data/mockMedia";
+import PlatformIcon from "@/components/PlatformIcon";
 import { useDownloadProgress } from "@/hooks/useDownloadProgress";
 import { copyText, downloadImageAsJpg } from "@/lib/clientActions";
 import {
@@ -121,11 +121,7 @@ function MediaHeader({
       <span
         className={`inline-flex items-center gap-1.5 rounded-full border border-white/15 bg-gradient-to-r px-2.5 py-1 text-[11px] font-semibold text-white ${media.platform.accent}`}
       >
-        {media.type === "video" ? (
-          <Film className="h-3 w-3" />
-        ) : (
-          <ImageIcon className="h-3 w-3" />
-        )}
+        <PlatformIcon id={media.platform.id} className="h-3 w-3" />
         {media.platform.name}
       </span>
 

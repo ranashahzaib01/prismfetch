@@ -23,13 +23,12 @@
 import { useEffect } from "react";
 import {
   Clock,
-  Film,
   History,
-  Image as ImageIcon,
   RotateCcw,
   Trash2,
   X,
 } from "lucide-react";
+import PlatformIcon from "@/components/PlatformIcon";
 import {
   formatRelativeTime,
   type HistoryEntry,
@@ -162,11 +161,10 @@ export default function HistoryDrawer({
                         <span
                           className={`inline-flex items-center gap-1 rounded-full border border-white/15 bg-gradient-to-r px-2 py-0.5 text-[10px] font-semibold text-white ${entry.platformAccent}`}
                         >
-                          {entry.mediaType === "video" ? (
-                            <Film className="h-2.5 w-2.5" />
-                          ) : (
-                            <ImageIcon className="h-2.5 w-2.5" />
-                          )}
+                          <PlatformIcon
+                            id={entry.platformId}
+                            className="h-2.5 w-2.5"
+                          />
                           {entry.platformName}
                         </span>
                         <span className="text-[10px] text-slate-500">
