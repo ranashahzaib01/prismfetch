@@ -130,7 +130,7 @@ Returns a `MediaItem`: either `type: "video"` (with `thumbnail`,
 | Status | When |
 |---|---|
 | `400` | Malformed URL, not `http(s)`, or a private/local address (see *Security*) |
-| `422` | Valid link, but unsupported / private / removed / contains no media |
+| `422` | Valid link, but private / removed / DRM-protected / no video or photo found |
 | `500` | Unexpected extractor failure |
 
 ### `GET /api/download`
@@ -159,8 +159,9 @@ deleted immediately if the request fails partway through.
 
 ## Security
 
-Short links are followed one step at a time and each step must be a supported
-platform on a public address. yt-dlp's generic extractor is off, image redirects
+Any public site is accepted, so safety does not depend on a domain list. Short
+links are followed one step at a time, every step must be `http(s)` on a public
+address, image redirects
 are re-checked, and connections to private addresses are refused at connect
 time. Run the tests with `pip install httpx` and
 `python -m unittest test_security`.
@@ -183,8 +184,7 @@ A hostname can resolve to several addresses, so **one** private answer fails
 the whole check — that closes the DNS-rebinding variant where only one of two
 answers is internal.
 
-Beyond that: CORS is an explicit allow-list, only the six supported platforms
-are accepted, and `MAX_FILE_SIZE_MB` caps what can be streamed.
+Beyond that: CORS is an explicit allow-list, and `MAX_FILE_SIZE_MB` caps what can be streamed.
 
 ---
 
@@ -194,21 +194,16 @@ are accepted, and `MAX_FILE_SIZE_MB` caps what can be streamed.
 |---|---|
 | `main.py` | The FastAPI app: routes, CORS, URL safety, downloads, cleanup |
 | `extractor.py` | Maps yt-dlp's `info` dict onto the frontend's `MediaItem`. Every display string is pre-formatted here. |
-| `platforms.py` | The Python mirror of `SUPPORTED_PLATFORMS` — the six supported platforms and `detect_platform()` |
+| `webpage.py` | Parses OpenGraph / `<video>` tags and image headers (Tier 3). No network access. |
+| `platforms.py` | The Python mirror of `SUPPORTED_PLATFORMS` — names and colours for the featured platforms, and `detect_platform()` |
 | `requirements.txt` | Pinned-minimum dependencies |
 | `.env.example` | Config template → copy to `.env` |
 
-### Adding a seventh platform
+### Featuring another platform
 
-`PlatformId` in the frontend is a **closed** union of six literals and
-`accent` must be real Tailwind classes, so the backend cannot invent
-platforms — unknown hosts get a clean `422`. To add one:
-
-1. Add the row to `PLATFORMS` in `backend/platforms.py`.
-2. Add the matching entry to `SUPPORTED_PLATFORMS` in `data/mockMedia.ts` and
-   widen the `PlatformId` union.
-
-Nothing else changes.
+Every public site already works under its own domain name. To give one a badge
+and colour, add the same row to `PLATFORMS` in `backend/platforms.py` and
+`SUPPORTED_PLATFORMS` in `data/mockMedia.ts`, and widen `PlatformId`.
 
 ---
 

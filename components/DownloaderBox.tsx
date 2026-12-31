@@ -17,7 +17,7 @@
  *   3. A compact chip list showing each item move Queued -> Fetching -> Ready
  *   4. Clicking a Ready chip opens that item's preview
  *
- * Shared by both modes: the two quick-test buttons and the six platform badges.
+ * Shared by both modes: the two quick-test buttons and the platform badges.
  *
  * This component owns NO media state. It reports upward through onFetch /
  * onQueueBatch; app/page.tsx decides what to do.
@@ -34,6 +34,7 @@ import {
   CheckCircle2,
   ClipboardPaste,
   FlaskConical,
+  Globe,
   Images,
   Layers,
   Link2,
@@ -189,7 +190,7 @@ export default function DownloaderBox({
       onNotify(
         platform
           ? `Pasted a ${platform.name} link from your clipboard.`
-          : "Pasted from clipboard - platform not recognised yet.",
+          : "Pasted from clipboard - that does not look like a link yet.",
         platform ? "success" : "info",
       );
     } catch {
@@ -371,7 +372,7 @@ export default function DownloaderBox({
                   onChange={(event) => onUrlChange(event.target.value)}
                   onFocus={() => setFocused(true)}
                   onBlur={() => setFocused(false)}
-                  placeholder="Paste a YouTube, Instagram, TikTok, Facebook, X or Pinterest link..."
+                  placeholder="Paste any public video, photo or post link..."
                   aria-label="Media URL"
                   autoComplete="off"
                   spellCheck={false}
@@ -379,7 +380,7 @@ export default function DownloaderBox({
                 />
 
                 {/* ---- Live detected-platform pill ---- */}
-                {detected && (
+                {detected && detected.id !== "web" && (
                   <span
                     className={`hidden shrink-0 items-center gap-1.5 rounded-full border border-white/15 bg-gradient-to-r px-2.5 py-1 text-[11px] font-semibold text-white sm:inline-flex ${detected.accent}`}
                     title={`Detected platform: ${detected.name}`}
@@ -435,7 +436,20 @@ export default function DownloaderBox({
             </div>
 
             {/* ---- Mobile-only detected pill (the inline one is hidden < sm) ---- */}
-            {detected && (
+            {/* ---- Any other site: named by its domain, on every screen size ---- */}
+            {detected?.id === "web" && (
+              <p className="mt-3 flex min-w-0 items-center gap-2 text-xs text-slate-400">
+                <Globe className="h-3.5 w-3.5 shrink-0 text-teal-300" />
+                <span className="min-w-0 break-words">
+                  <span className="font-semibold text-white">
+                    {detected.name}
+                  </span>{" "}
+                  detected — auto-detecting video/photo
+                </span>
+              </p>
+            )}
+
+            {detected && detected.id !== "web" && (
               <p className="mt-3 flex items-center gap-2 text-xs text-slate-400 sm:hidden">
                 <span
                   className={`inline-flex items-center gap-1 rounded-full border border-white/15 bg-gradient-to-r px-2 py-0.5 text-[11px] font-semibold text-white ${detected.accent}`}
@@ -648,6 +662,23 @@ export default function DownloaderBox({
                 </button>
               );
             })}
+
+            {/* Not a sample: there is no single link that stands for "any site". */}
+            <button
+              type="button"
+              onClick={() =>
+                (mode === "single" ? inputRef : textareaRef).current?.focus()
+              }
+              title="Paste a link from any public site"
+              className={`glass-interactive flex items-center gap-2 px-3 py-2 text-xs font-medium text-slate-100 sm:text-sm ${
+                mode === "single" && detected?.id === "web"
+                  ? "border-cyan-300/50"
+                  : ""
+              }`}
+            >
+              <Globe className="h-3.5 w-3.5 text-teal-300" aria-hidden="true" />
+              + Any Web Link
+            </button>
           </div>
         </div>
       </div>

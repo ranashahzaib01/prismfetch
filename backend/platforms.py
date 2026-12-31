@@ -4,28 +4,18 @@ backend/platforms.py
 The platform registry - the Python mirror of `SUPPORTED_PLATFORMS` in the
 frontend's `data/mockMedia.ts`.
 
-Why this file exists
-    The frontend's `PlatformInfo` type is a CLOSED contract: `PlatformId` is a
-    union of exactly six string literals, and `accent` must be a real pair of
-    Tailwind gradient classes. The backend therefore cannot invent platforms -
-    it has to answer with one of these six entries, or reject the link.
+Any public site is accepted. The rows below only give well-known networks
+their own name, colour and blurb; every other host gets a generic row built by
+`web_platform()` and labelled with its real domain.
 
-    Keeping the table here (rather than scattered through main.py) means the
-    two sides of the app stay in step: if you add a seventh platform to
-    `SUPPORTED_PLATFORMS` in the frontend, copy the same row into PLATFORMS
-    below and everything else follows.
-
-To support more of yt-dlp's ~1800 sites
-    1. Add the row here (id, name, domains, accent, ...).
-    2. Add the matching entry to `SUPPORTED_PLATFORMS` in data/mockMedia.ts
-       and widen the `PlatformId` union.
-    Nothing else needs to change.
+To feature another network, add the row here AND in `SUPPORTED_PLATFORMS`
+(widening the `PlatformId` union there).
 -----------------------------------------------------------------------------
 """
 
 from __future__ import annotations
 
-from typing import Any, Optional
+from typing import Any
 from urllib.parse import urlparse
 
 # Each dict is serialised straight into the frontend's `PlatformInfo` shape,
@@ -91,34 +81,64 @@ PLATFORMS: list[dict[str, Any]] = [
         "blurb": "Pins, idea pins and full image boards.",
         "formatChips": ["JPG", "Carousel ZIP", "MP4"],
     },
+    {
+        "id": "linkedin",
+        "name": "LinkedIn",
+        "domains": ["linkedin.com", "lnkd.in"],
+        "sampleUrl": "https://www.linkedin.com/posts/prismfetch-demo-photo",
+        "accent": "from-sky-500/80 to-blue-700/80",
+        "demoKind": "carousel",
+        "blurb": "Photos and videos from public posts.",
+        "formatChips": ["JPG", "MP4", "MP3"],
+    },
+    {
+        "id": "reddit",
+        "name": "Reddit",
+        "domains": ["reddit.com", "redd.it"],
+        "sampleUrl": "https://www.reddit.com/r/prismfetch/comments/demo/",
+        "accent": "from-orange-400/80 to-red-500/80",
+        "demoKind": "video",
+        "blurb": "Hosted videos with sound, plus image posts.",
+        "formatChips": ["MP4", "MP3", "JPG"],
+    },
 ]
 
-#: Human list used in the "unsupported platform" error message.
-PLATFORM_NAMES = ", ".join(p["name"] for p in PLATFORMS)
 
-
-def detect_platform(url: str) -> Optional[dict[str, Any]]:
-    """
-    Return the PLATFORMS row matching this URL, or None.
-
-    Mirrors `detectPlatform()` in data/mockMedia.ts: the protocol and a
-    leading "www." are stripped, then the host is compared against each
-    platform's domains, allowing subdomains.
-    """
+def _host_of(url: str) -> str:
+    """Lower-case hostname without a leading "www."."""
     try:
         host = (urlparse(url).hostname or "").lower()
     except ValueError:
-        return None
+        return ""
+    return host[4:] if host.startswith("www.") else host
 
-    if not host:
-        return None
 
-    if host.startswith("www."):
-        host = host[4:]
+def web_platform(host: str) -> dict[str, Any]:
+    """The generic row for a site without an entry above."""
+    return {
+        "id": "web",
+        "name": host,
+        "domains": [host],
+        "sampleUrl": f"https://{host}/",
+        "accent": "from-teal-400/80 to-indigo-500/80",
+        "demoKind": "video",
+        "blurb": "Any public page with a video or photo.",
+        "formatChips": ["MP4", "MP3", "JPG"],
+    }
+
+
+def detect_platform(url: str) -> dict[str, Any]:
+    """
+    The featured row matching this URL, or a generic one named after its host.
+
+    Mirrors `detectPlatform()` in data/mockMedia.ts: "www." is stripped, then
+    the host is compared with each platform's domains, allowing subdomains.
+    """
+    host = _host_of(url)
 
     for platform in PLATFORMS:
         for domain in platform["domains"]:
             if host == domain or host.endswith("." + domain):
                 return platform
 
-    return None
+    return web_platform(host)

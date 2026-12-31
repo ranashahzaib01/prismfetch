@@ -7,4 +7,5 @@ fastapi>=0.115          # the web framework + automatic /docs
 uvicorn[standard]>=0.32 # ASGI server (the [standard] extra adds fast reload)
 yt-dlp>=2024.11.18      # the actual media extractor
 pydantic>=2.9           # request/response validation (FastAPI depends on it)
+certifi>=2024.8.30     # trusted root certificates for page and image fetches
 python-dotenv>=1.0      # loads backend/.env into the environment

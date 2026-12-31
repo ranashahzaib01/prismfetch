@@ -55,6 +55,7 @@ import {
   type PhotoItem,
   type VideoFormat,
   type VideoMedia,
+  thumbnailFor,
 } from "@/data/mockMedia";
 import { useDownloadProgress } from "@/hooks/useDownloadProgress";
 import { copyText, downloadImageAsJpg } from "@/lib/clientActions";
@@ -139,18 +140,24 @@ function MediaHeader({
 
       {/* Stats row - wraps instead of overflowing on narrow screens. */}
       <div className="mt-3 flex flex-wrap items-center gap-x-4 gap-y-2 text-xs text-slate-400">
-        <span className="inline-flex items-center gap-1.5">
-          <Eye className="h-3.5 w-3.5" />
-          {media.stats.views}
-        </span>
-        <span className="inline-flex items-center gap-1.5">
-          <Heart className="h-3.5 w-3.5" />
-          {media.stats.likes}
-        </span>
-        <span className="inline-flex items-center gap-1.5">
-          <CalendarDays className="h-3.5 w-3.5" />
-          {media.stats.uploaded}
-        </span>
+        {media.stats.views && (
+          <span className="inline-flex items-center gap-1.5">
+            <Eye className="h-3.5 w-3.5" />
+            {media.stats.views}
+          </span>
+        )}
+        {media.stats.likes && (
+          <span className="inline-flex items-center gap-1.5">
+            <Heart className="h-3.5 w-3.5" />
+            {media.stats.likes}
+          </span>
+        )}
+        {media.stats.uploaded && (
+          <span className="inline-flex items-center gap-1.5">
+            <CalendarDays className="h-3.5 w-3.5" />
+            {media.stats.uploaded}
+          </span>
+        )}
       </div>
 
       {/* Copy the caption / title. */}
@@ -288,7 +295,7 @@ function VideoPreview({
             >
               {/* eslint-disable-next-line @next/next/no-img-element -- inline SVG data-URI poster, nothing for next/image to optimise */}
               <img
-                src={media.thumbnail}
+                src={thumbnailFor(media)}
                 alt={`Thumbnail for ${media.title}`}
                 width={1280}
                 height={720}
@@ -320,18 +327,21 @@ function VideoPreview({
 
             {/* ---- Download Cover Thumbnail (JPG) ---- */}
             <div className="mt-3">
-              <button
-                type="button"
-                onClick={handleCoverDownload}
-                disabled={
-                  coverJob.phase === "preparing" ||
-                  coverJob.phase === "downloading"
-                }
-                className="glass-interactive flex w-full items-center justify-center gap-2 px-4 py-2.5 text-xs font-medium text-slate-100 disabled:opacity-60 sm:text-sm"
-              >
-                <ImageDown className="h-4 w-4 text-cyan-300" />
-                Download Cover Thumbnail (JPG)
-              </button>
+              {/* Nothing to save when the source publishes no poster. */}
+              {media.thumbnail && (
+                <button
+                  type="button"
+                  onClick={handleCoverDownload}
+                  disabled={
+                    coverJob.phase === "preparing" ||
+                    coverJob.phase === "downloading"
+                  }
+                  className="glass-interactive flex w-full items-center justify-center gap-2 px-4 py-2.5 text-xs font-medium text-slate-100 disabled:opacity-60 sm:text-sm"
+                >
+                  <ImageDown className="h-4 w-4 text-cyan-300" />
+                  Download Cover Thumbnail (JPG)
+                </button>
+              )}
               <ProgressBar job={coverJob} label="Cover thumbnail" />
             </div>
           </div>
@@ -446,10 +456,9 @@ function VideoPreview({
           </div>
 
           <p className="mt-4 text-[11px] leading-relaxed text-slate-500">
-            Demo mode: video and audio progress bars are simulated and no media
-            file leaves your browser. The cover thumbnail is the exception - it
-            is generated locally and saved for real. Connect the FastAPI /
-            yt-dlp backend described in README.md to make the rest real.
+            {isLive
+              ? "Files come from the backend and are saved by your browser."
+              : "Demo mode: video and audio progress bars are simulated and no media file leaves your browser. The cover thumbnail is the exception - it is generated locally and saved for real. Connect the FastAPI / yt-dlp backend described in README.md to make the rest real."}
           </p>
         </div>
       </article>
@@ -464,7 +473,7 @@ function VideoPreview({
         <div className="relative overflow-hidden rounded-2xl border border-white/12">
           {/* eslint-disable-next-line @next/next/no-img-element -- inline SVG data-URI poster */}
           <img
-            src={media.thumbnail}
+            src={thumbnailFor(media)}
             alt={`Enlarged preview of ${media.title}`}
             width={1280}
             height={720}
@@ -501,6 +510,8 @@ function CarouselPreview({
 }) {
   const { getJob, startDownload, startLiveDownload } = useDownloadProgress();
   const isLive = apiMode === "live";
+  /** A lone photo gets one centred card and no ZIP or selection controls. */
+  const isSingle = media.photos.length === 1;
   /** Which photo is open in the lightbox (null = closed). */
   const [lightboxPhoto, setLightboxPhoto] = useState<PhotoItem | null>(null);
   /** True when checkboxes are showing. */
@@ -537,7 +548,7 @@ function CarouselPreview({
     const record = () =>
       onDownloadComplete({
         media,
-        formatLabel: `Photo ${photo.index} (JPG)`,
+        formatLabel: `Photo ${photo.index} (${photo.format ?? "JPG"})`,
         sizeLabel: photo.sizeLabel,
       });
 
@@ -628,9 +639,12 @@ function CarouselPreview({
         <div className="p-4 sm:p-6">
           <div className="flex flex-wrap items-center justify-between gap-3">
             <h4 className="text-xs font-semibold uppercase tracking-[0.16em] text-slate-400">
-              {media.photos.length} photos in this post
+              {isSingle
+                ? "1 photo in this post"
+                : `${media.photos.length} photos in this post`}
             </h4>
 
+            {!isSingle && (
             <div className="flex flex-wrap items-center gap-2">
               {selectMode && (
                 <button
@@ -662,9 +676,14 @@ function CarouselPreview({
                 {selectMode && selectedCount > 0 ? ` (${selectedCount})` : ""}
               </button>
             </div>
+            )}
           </div>
 
-          <div className="mt-4 grid grid-cols-1 gap-4 md:grid-cols-2 lg:grid-cols-4">
+          <div
+            className={`mt-4 grid grid-cols-1 gap-4 ${
+              isSingle ? "mx-auto max-w-xl" : "md:grid-cols-2 lg:grid-cols-4"
+            }`}
+          >
             {media.photos.map((photo) => {
               const job = getJob(photo.id);
               const checked = selectedIds.includes(photo.id);
@@ -698,12 +717,19 @@ function CarouselPreview({
                         alt={photo.alt}
                         width={photo.width}
                         height={photo.height}
-                        className="aspect-square w-full object-cover transition-transform duration-500 group-hover:scale-[1.06]"
+                        referrerPolicy="no-referrer"
+                        className={`w-full transition-transform duration-500 ${
+                          isSingle
+                            ? "h-auto max-h-[60dvh] object-contain group-hover:scale-[1.02]"
+                            : "aspect-square object-cover group-hover:scale-[1.06]"
+                        }`}
                       />
 
-                      <span className="absolute left-2 top-2 grid h-6 w-6 place-items-center rounded-md border border-white/20 bg-black/60 text-[11px] font-semibold text-white backdrop-blur-sm">
-                        {photo.index}
-                      </span>
+                      {!isSingle && (
+                        <span className="absolute left-2 top-2 grid h-6 w-6 place-items-center rounded-md border border-white/20 bg-black/60 text-[11px] font-semibold text-white backdrop-blur-sm">
+                          {photo.index}
+                        </span>
+                      )}
 
                       {/* Checkbox in select mode, zoom hint otherwise. */}
                       {selectMode ? (
@@ -742,7 +768,7 @@ function CarouselPreview({
                        label down to an ellipsis. */}
                   <div className="mt-3">
                     <p className="truncate text-[11px] text-slate-400">
-                      JPG &middot; {photo.sizeLabel}
+                      {photo.format ?? "JPG"} &middot; {photo.sizeLabel}
                     </p>
                     <button
                       type="button"
@@ -750,11 +776,11 @@ function CarouselPreview({
                       disabled={
                         job.phase === "preparing" || job.phase === "downloading"
                       }
-                      aria-label={`Download photo ${photo.index} as JPG`}
+                      aria-label={`Download photo ${photo.index} as ${photo.format ?? "JPG"}`}
                       className="glass-interactive mt-2 flex w-full items-center justify-center gap-1.5 px-2.5 py-2 text-[11px] font-medium text-slate-100 disabled:opacity-60"
                     >
                       <Download className="h-3.5 w-3.5 text-cyan-300" />
-                      Download JPG
+                      Download {photo.format ?? "JPG"}
                     </button>
                   </div>
 
@@ -765,6 +791,7 @@ function CarouselPreview({
           </div>
 
           {/* ---------------- Download All / Selected (ZIP) ---------------- */}
+          {!isSingle && (
           <div className="glass mt-5 p-4">
             <div className="flex flex-col gap-3 sm:flex-row sm:items-center sm:justify-between">
               <div className="flex min-w-0 items-center gap-3">
@@ -803,10 +830,12 @@ function CarouselPreview({
               label={`ZIP archive (${zipTargetCount})`}
             />
           </div>
+          )}
 
           <p className="mt-4 text-[11px] leading-relaxed text-slate-500">
-            Demo mode: progress bars are simulated and no file leaves your
-            browser.
+            {isLive
+              ? "Files come from the backend and are saved by your browser."
+              : "Demo mode: progress bars are simulated and no file leaves your browser."}
           </p>
         </div>
       </article>
@@ -838,7 +867,7 @@ function CarouselPreview({
               className="btn-glow flex items-center gap-2 rounded-xl px-5 py-3 text-sm"
             >
               <Download className="h-4 w-4" strokeWidth={2.5} />
-              Download JPG
+              Download {lightboxPhoto.format ?? "JPG"}
             </button>
           </div>
         )}

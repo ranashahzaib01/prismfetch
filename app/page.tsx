@@ -9,7 +9,7 @@
  *   3. <DownloaderBox />   - single-link bar OR batch queue, badges, tests
  *   4. <LoadingSkeleton /> - while a link is being resolved
  *   5. <MediaPreview />    - the resolved video card or photo carousel grid
- *   6. <PlatformsGrid />   - clickable showcase of the six platforms
+ *   6. <PlatformsGrid />   - clickable showcase of the featured platforms
  *   7. <HowItWorks />      - three glass steps
  *   8. <FaqSection />      - five-item accordion
  *   9. <Footer />          - credits, contact and the #contact anchor
@@ -282,7 +282,9 @@ export default function Home() {
         notify(
           result.media.type === "video"
             ? `${result.media.platform.name} video ready to download.`
-            : `${result.media.platform.name} carousel ready - ${result.media.photos.length} photos found.`,
+            : result.media.photos.length === 1
+              ? `${result.media.platform.name} photo ready to download.`
+              : `${result.media.platform.name} carousel ready - ${result.media.photos.length} photos found.`,
           "success",
         );
       } else {
@@ -464,7 +466,7 @@ export default function Home() {
             {/* Kept truthful: saying "demo build" while the status pill below
                 says "Live API" would be two contradicting claims on one
                 screen. The badge follows the actual data source. */}
-            6 platforms supported &middot;{" "}
+            Any public link &middot;{" "}
             {apiMode === "live"
               ? "live extraction"
               : apiMode === "demo"

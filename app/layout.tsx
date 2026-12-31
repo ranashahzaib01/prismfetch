@@ -33,7 +33,7 @@ export const metadata: Metadata = {
     template: "%s | PrismFetch",
   },
   description:
-    "PrismFetch is a fast, glassmorphic downloader interface for YouTube, Instagram, TikTok, Facebook, X (Twitter) and Pinterest. Paste a link, preview the media, and grab video, audio or full photo carousels.",
+    "PrismFetch is a fast, glassmorphic downloader interface for YouTube, Instagram, TikTok, Facebook, X (Twitter), Pinterest, LinkedIn, Reddit and any other public link. Paste a link, preview the media, and grab video, audio or full photo carousels.",
   keywords: [
     "video downloader",
     "photo downloader",

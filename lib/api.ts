@@ -65,16 +65,15 @@ const HEALTH_TIMEOUT_MS = process.env.NODE_ENV === "development" ? 2500 : 15_000
  *
  * A balance, not an arbitrary number. Real extractions measured here take
  * 3-8 seconds, but a cold Instagram or Facebook link can be slower, so the
- * ceiling has to be generous. The cost of a generous ceiling is that an
- * unreachable backend (a host that hangs rather than refusing the connection)
- * makes the user wait this long before the app drops to Demo Mode.
+ * ceiling has to be generous.
  *
- * 30s keeps roughly 4x headroom over the slowest observed real extraction
- * while halving that worst case. The health probe above is capped much
+ * 60s because an unknown site may go through all three extraction tiers (short
+ * link, yt-dlp, then the page itself). Running out of time is reported as a slow
+ * site, NOT as an offline backend. The health probe above is capped much
  * tighter, which is why PAGE LOAD never waits this long - only an in-flight
  * fetch can.
  */
-const EXTRACT_TIMEOUT_MS = 30_000;
+const EXTRACT_TIMEOUT_MS = 60_000;
 
 /* ========================================================================== */
 /* 2. Types                                                                    */
@@ -262,7 +261,14 @@ export async function login(password: string): Promise<string | null> {
  * Never throws: every outcome is expressed in the returned `ExtractResult`,
  * so the page can branch on data instead of on exceptions.
  */
-export async function extractMedia(url: string): Promise<ExtractResult> {
+export async function extractMedia(rawUrl: string): Promise<ExtractResult> {
+  // The server insists on a scheme; people paste "example.com/post" without one.
+  const trimmed = rawUrl.trim();
+  const url =
+    trimmed && !/^[a-z][a-z0-9+.-]*:/i.test(trimmed)
+      ? `https://${trimmed}`
+      : trimmed;
+
   let response: Response;
 
   try {
@@ -275,7 +281,15 @@ export async function extractMedia(url: string): Promise<ExtractResult> {
       },
       EXTRACT_TIMEOUT_MS,
     );
-  } catch {
+  } catch (error) {
+    if (error instanceof DOMException && error.name === "AbortError") {
+      return {
+        ok: false,
+        offline: false,
+        error: "That site took too long to answer. Try again in a moment.",
+      };
+    }
+
     // Could not reach the backend at all -> the caller should use Demo Mode.
     return {
       ok: false,
@@ -340,6 +354,8 @@ export function getDownloadUrl(
   if (bitrate) {
     params.set("type", "mp3");
     params.set("bitrate", bitrate);
+    // Tells the backend when the source is one plain file ("direct-mp3").
+    params.set("format_id", formatId);
   } else {
     params.set("format_id", formatId);
   }

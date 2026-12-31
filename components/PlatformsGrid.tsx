@@ -1,7 +1,7 @@
 /**
  * components/PlatformsGrid.tsx
  * ----------------------------------------------------------------------------
- * A showcase grid of every supported platform.
+ * A showcase grid of the featured platforms, plus an "any web link" card.
  *
  * Layout: 1 column on mobile, 2 on tablet, 3 on desktop.
  * Each card lists the platform's capability chips (MP4, MP3, No Watermark,
@@ -9,13 +9,13 @@
  * platform's sample link and runs the preview immediately.
  *
  * All of the content is driven by SUPPORTED_PLATFORMS in data/mockMedia.ts,
- * so adding a seventh platform needs no change in this file.
+ * so adding another platform needs no change in this file.
  * ----------------------------------------------------------------------------
  */
 
 "use client";
 
-import { ArrowUpRight } from "lucide-react";
+import { ArrowUpRight, Globe } from "lucide-react";
 import {
   SUPPORTED_PLATFORMS,
   type MediaKind,
@@ -50,10 +50,11 @@ export default function PlatformsGrid({
           Supported platforms
         </span>
         <h2 className="mt-5 text-2xl font-semibold tracking-tight text-white sm:text-3xl md:text-4xl">
-          Six networks, <span className="text-prism">one paste box</span>
+          Any public link, <span className="text-prism">one paste box</span>
         </h2>
         <p className="mt-3 text-sm leading-relaxed text-slate-400 sm:text-base">
-          Tap any card to load a live sample preview for that platform.
+          Tap a card to load a sample preview, or paste a link from any other
+          public site and the video or photo is detected for you.
         </p>
       </div>
 
@@ -101,6 +102,31 @@ export default function PlatformsGrid({
             </div>
           </button>
         ))}
+
+        <a href="#downloader" className="glass-interactive group min-w-0 p-5 sm:p-6">
+          <div className="flex items-start justify-between gap-3">
+            <span className="grid h-11 w-11 shrink-0 place-items-center rounded-2xl border border-white/15 bg-gradient-to-br from-teal-400/80 to-indigo-500/80">
+              <Globe className="h-5 w-5 text-white" aria-hidden="true" />
+            </span>
+            <ArrowUpRight className="h-4 w-4 shrink-0 text-slate-500 transition-colors duration-300 group-hover:text-cyan-300" />
+          </div>
+          <h3 className="mt-4 text-base font-semibold text-white sm:text-lg">
+            Any web link
+          </h3>
+          <p className="mt-1.5 text-sm leading-relaxed text-slate-400">
+            TED, Twitch, news sites, blogs, or a direct .mp4 or .jpg address.
+          </p>
+          <div className="mt-4 flex flex-wrap gap-1.5">
+            {["MP4", "MP3", "JPG", "ZIP"].map((chip) => (
+              <span
+                key={chip}
+                className="rounded-md border border-white/12 bg-white/6 px-2 py-1 text-[10px] font-medium text-slate-300"
+              >
+                {chip}
+              </span>
+            ))}
+          </div>
+        </a>
       </div>
     </section>
   );

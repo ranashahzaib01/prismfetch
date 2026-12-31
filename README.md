@@ -18,7 +18,7 @@ glassmorphic front-end built with **Next.js (App Router)**, **TypeScript**,
 |---|---|
 | **Paste & detect** | Live platform auto-detection while you type or paste, shown as a coloured pill. |
 | **Clipboard paste** | One-tap `navigator.clipboard.readText()` with a graceful sample-URL fallback when the browser blocks clipboard access. |
-| **Six platforms** | YouTube, Instagram, TikTok, Facebook, X (Twitter), Pinterest — each badge loads a sample link and previews it instantly. |
+| **Any public link** | Eight featured networks (YouTube, Instagram, TikTok, Facebook, X, Pinterest, LinkedIn, Reddit) have a badge with a sample link. Any other public page or direct media file is detected as video or photo automatically. |
 | **Video preview** | Poster, title, creator, view/like/date stats, duration badge, zoom-and-play modal. |
 | **Four video formats** | 1080p MP4, 720p MP4, 480p MP4 and MP3 audio, each with its **own independent** simulated progress bar. |
 | **Photo carousels** | Responsive grid (1 col mobile → 2 tablet → 4 desktop) with index badges, lightbox zoom, per-photo **Download JPG**, and a glowing **Download All (ZIP)** button. |
@@ -180,6 +180,20 @@ The switch is automatic. The page probes `/api/health` on load, and if the
 backend disappears mid-session the next fetch falls back to the mocks and says
 so. **No configuration is needed to try the app** - clone it, `npm run dev`,
 and everything works in Demo Mode.
+
+### Any public link: three tiers
+
+Short links are followed first, with every hop checked. Then the backend looks
+for media in this order and stops at the first hit:
+
+1. **Direct file** - the link itself is a video or image.
+2. **yt-dlp** - 1,700+ sites, plus players embedded in ordinary pages.
+3. **Page tags** - `og:video`, `og:image`, `twitter:image`, `<video>`. This is
+   how photo posts (LinkedIn, blogs) work.
+
+"Any public link" has limits: posts behind a sign-in, DRM-protected videos and
+sites that block servers (Dailymotion, Threads, often Reddit and Vimeo) return a message
+instead. Page tags usually list only the first photo of a multi-photo post.
 
 ### Run the full stack
 

@@ -219,6 +219,26 @@ app/page.tsx            ▼                             ▼
                                    identical render
 ```
 
+### Three-tier extraction
+
+`main.load_media()` returns one yt-dlp-shaped info dict whichever tier found the
+media, so `build_media_item()` and `/api/download` have a single input format.
+
+| Tier | Where | Finds |
+|---|---|---|
+| 1 | `_direct_file_info()` | A link whose Content-Type (or extension) is a video or image |
+| 2 | `_extract_info()` | Anything yt-dlp can read, generic extractor included |
+| 3 | `_page_info()` + `webpage.py` | OpenGraph / Twitter / `<video>` tags; at most 2 MB of HTML in 10 s |
+
+Plain files use the format ids `direct` and `direct-mp3`, which `/api/download`
+fetches itself instead of passing to yt-dlp.
+
+There is no domain allow-list, so SSRF safety rests on two checks:
+`assert_safe_url()` on the link and every redirect, and `guarded_network()`, which
+refuses non-public addresses at the moment of connecting, inside yt-dlp too.
+Anything that would connect outside Python (ffmpeg fetching URLs, rtmpdump,
+curl_cffi) is switched off. **Do not install `curl_cffi`** expecting it to work.
+
 ### Who decides the mode
 
 `app/page.tsx` owns `apiMode: "checking" | "live" | "demo"`. One probe on
@@ -298,7 +318,9 @@ matching `MediaItem` drops in with **zero UI changes**.
 ```ts
 type PlatformId =
   | "youtube" | "instagram" | "tiktok"
-  | "facebook" | "twitter"  | "pinterest";
+  | "facebook" | "twitter"  | "pinterest"
+  | "linkedin" | "reddit"
+  | "web";                  // any other site, named after its domain
 
 type MediaKind = "video" | "carousel";
 
@@ -315,7 +337,7 @@ interface VideoFormat {
   id:        string;          // React key AND progress-bar key — must be unique
   label:     string;          // "1080p MP4" | "MP3 Audio"
   quality:   string;          // "1080p" | "320 kbps"
-  container: "mp4" | "mp3";
+  container: "mp4" | "webm" | "mov" | "mp3";
   sizeLabel: string;          // PRE-FORMATTED, e.g. "148.6 MB"
   kind:      "video" | "audio";
 }
@@ -423,7 +445,7 @@ real backend replaces it.
 
 | Function | Contract |
 |---|---|
-| `detectPlatform(url)` | Returns `PlatformInfo \| null`. Deliberately tolerant: strips the protocol and `www.`, takes the host up to the first `/`, and matches exact host or subdomain. Works on half-typed URLs, which is what the live pill needs. |
+| `detectPlatform(url)` | Returns `PlatformInfo \| null`; a complete but unlisted host gives a generic `web` entry. Deliberately tolerant: strips the protocol and `www.`, takes the host up to the first `/`, and matches exact host or subdomain. Works on half-typed URLs, which is what the live pill needs. |
 | `looksLikeUrl(url)` | Cheap shape check used before a fetch is attempted. |
 | `resolveMockResponse(url, opts)` | The seam. Sleeps `opts.delayMs ?? 1100` ms so the skeleton is visible, validates, then returns a `FetchResult`. `opts.forceKind` is how the two quick-test buttons force a video or a carousel regardless of the platform. |
 | `makePoster({...})` | Builds a gradient SVG and returns it as a URI-encoded `data:` URL. Demo images therefore never 404, never block first paint, and work offline. |
@@ -524,7 +546,7 @@ by setting three properties — no React tree re-render, no flash.
 | Add a keyboard shortcut | The single `keydown` effect in `app/page.tsx`. |
 | Move the backend URL | `.env.local` (`NEXT_PUBLIC_API_URL`), and `ALLOWED_ORIGINS` in `backend/.env`. |
 | Change how a yt-dlp field maps to the UI | `backend/extractor.py` - nothing else reads yt-dlp. |
-| Add a supported platform | `PLATFORMS` in `backend/platforms.py` **and** `SUPPORTED_PLATFORMS` in `data/mockMedia.ts`; widen `PlatformId`. |
+| Feature a platform (others already work) | `PLATFORMS` in `backend/platforms.py` **and** `SUPPORTED_PLATFORMS` in `data/mockMedia.ts`; widen `PlatformId`. |
 | Change the download size cap | `MAX_FILE_SIZE_MB` in `backend/.env`. |
 | Go live with a real API | `handleFetch` in `app/page.tsx` — one function. See README. |
 

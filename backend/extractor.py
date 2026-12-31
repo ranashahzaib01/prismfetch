@@ -36,6 +36,10 @@ TARGET_HEIGHTS = (1080, 720, 480)
 # frontend. The key is the bitrate in kbps.
 AUDIO_BITRATES = (320, 192, 128)
 
+# `VideoFormat.id` values for media that is one plain file, not a yt-dlp format.
+DIRECT_VIDEO_ID = "direct"
+DIRECT_AUDIO_ID = "direct-mp3"
+
 
 # ===========================================================================
 # 1. Formatting helpers - every user-visible string is produced here
@@ -173,12 +177,18 @@ def build_video_formats(info: dict[str, Any]) -> list[dict[str, Any]]:
         unavailable. The frontend treats this field as an opaque key, so
         putting a selector here costs nothing and buys a lot of robustness.
     """
-    raw_formats: list[dict[str, Any]] = info.get("formats") or []
+    # A single-file result has no list: the info dict itself is the format.
+    raw_formats: list[dict[str, Any]] = info.get("formats") or (
+        [info] if info.get("url") else []
+    )
     audio_size = _best_audio_size(raw_formats)
 
     video_formats = [
         f for f in raw_formats if f.get("vcodec") not in (None, "none")
     ]
+    # Every format says "no audio track": a silent clip, so there is no MP3 to
+    # offer and the merge selectors need a video-only fallback.
+    silent = bool(raw_formats) and all(f.get("acodec") == "none" for f in raw_formats)
 
     # Which dimension a yt-dlp selector must constrain. For landscape video
     # that is `height`; for portrait video (TikTok, Reels, Shorts) the short
@@ -227,7 +237,10 @@ def build_video_formats(info: dict[str, Any]) -> list[dict[str, Any]]:
                 "id": (
                     f"bestvideo[{dimension}<={height}][ext=mp4]+bestaudio[ext=m4a]/"
                     f"best[{dimension}<={height}][ext=mp4]/"
-                    f"best[{dimension}<={height}]"
+                    f"best[{dimension}<={height}]/"
+                    # Sites that only publish separate non-MP4 streams.
+                    f"bestvideo[{dimension}<={height}]+bestaudio"
+                    + (f"/bestvideo[{dimension}<={height}]" if silent else "")
                 ),
                 "label": f"{height}p MP4",
                 "quality": f"{height}p",
@@ -237,8 +250,25 @@ def build_video_formats(info: dict[str, Any]) -> list[dict[str, Any]]:
             }
         )
 
-    # Always offer audio. The UI's bitrate selector sends 320/192/128 as a
-    # separate query parameter, so one row is enough here.
+    # Many smaller sites publish one file and no resolution at all.
+    if not results and any(_may_have_video(f) for f in raw_formats):
+        size = max((_format_size(f) or 0 for f in raw_formats), default=0)
+        results.append(
+            {
+                "id": "bestvideo[ext=mp4]+bestaudio[ext=m4a]/best/bestvideo+bestaudio/bestvideo",
+                "label": "Best quality MP4",
+                "quality": "Best available",
+                "container": "mp4",
+                "sizeLabel": human_size(size),
+                "kind": "video",
+            }
+        )
+
+    if silent:
+        return results
+
+    # Otherwise always offer audio. The UI's bitrate selector sends 320/192/128
+    # as a separate query parameter, so one row is enough here.
     duration = info.get("duration") or 0
     mp3_bytes = (320 * 1000 / 8) * duration if duration else 0
 
@@ -254,6 +284,40 @@ def build_video_formats(info: dict[str, Any]) -> list[dict[str, Any]]:
     )
 
     return results
+
+
+def _may_have_video(fmt: dict[str, Any]) -> bool:
+    """A missing vcodec means "unknown", which usually turns out to be video."""
+    if fmt.get("vcodec") == "none":
+        return False
+    return (fmt.get("ext") or "").lower() not in {"mp3", "m4a", "ogg", "opus", "wav", "flac", "aac"}
+
+
+def build_direct_formats(size: Optional[int], ext: str) -> list[dict[str, Any]]:
+    """
+    Rows for a plain video file found by Tier 1 or Tier 3.
+
+    The ids are markers, not yt-dlp selectors: /api/download sees them and
+    fetches the file itself.
+    """
+    return [
+        {
+            "id": DIRECT_VIDEO_ID,
+            "label": f"Original {ext.upper()}",
+            "quality": "Original",
+            "container": ext,
+            "sizeLabel": human_size(size),
+            "kind": "video",
+        },
+        {
+            "id": DIRECT_AUDIO_ID,
+            "label": "MP3 Audio",
+            "quality": "320 kbps",
+            "container": "mp3",
+            "sizeLabel": "Unknown size",
+            "kind": "audio",
+        },
+    ]
 
 
 # ===========================================================================
@@ -298,11 +362,13 @@ def build_photos(entries: list[dict[str, Any]], title: str) -> list[dict[str, An
     """Produce the `photos[]` array for a CarouselMedia response."""
     photos: list[dict[str, Any]] = []
 
-    for index, entry in enumerate(entries, start=1):
+    for entry in entries:
         src = _entry_image_url(entry)
         if not src:
             continue
 
+        # Counted after the skip: /api/download?index= uses this same list.
+        index = len(photos) + 1
         photos.append(
             {
                 "id": f"photo-{index}",
@@ -313,6 +379,7 @@ def build_photos(entries: list[dict[str, Any]], title: str) -> list[dict[str, An
                 "height": entry.get("height") or 1080,
                 "sizeLabel": human_size(_format_size(entry)),
                 "alt": f"Photo {index} from {title}",
+                "format": (entry.get("ext") or "jpg").upper().replace("JPEG", "JPG"),
             }
         )
 
@@ -338,6 +405,10 @@ def _best_thumbnail(info: dict[str, Any]) -> str:
 
 def _stats(info: dict[str, Any]) -> dict[str, str]:
     """The pre-formatted stats block shared by both media types."""
+    if info.get("_no_stats"):
+        # Tier 1 / Tier 3: there is nothing to read them from, so the UI hides them.
+        return {"views": "", "likes": "", "uploaded": ""}
+
     return {
         "views": human_count(info.get("view_count"), "views"),
         "likes": human_count(info.get("like_count"), "likes"),
@@ -347,6 +418,10 @@ def _stats(info: dict[str, Any]) -> dict[str, str]:
 
 def _author(info: dict[str, Any]) -> tuple[str, str]:
     """(display name, @handle) with sensible fallbacks."""
+    if info.get("_domain"):
+        name = info.get("uploader") or info["_domain"]
+        return name, info["_domain"] if name != info["_domain"] else ""
+
     name = (
         info.get("uploader")
         or info.get("channel")
@@ -404,11 +479,13 @@ def build_media_item(
         info = video_entries[0]
 
     # ---- Video -----------------------------------------------------------
-    formats = build_video_formats(info)
+    if info.get("_direct_video"):
+        formats = build_direct_formats(info.get("filesize"), info["ext"])
+    else:
+        formats = build_video_formats(info)
 
-    # `formats` always contains the MP3 row, so a length of 1 means no video
-    # stream was found at all.
-    if len(formats) == 1 and not info.get("duration"):
+    # Only the MP3 row (or nothing): no video stream was found at all.
+    if not any(row["kind"] == "video" for row in formats) and not info.get("duration"):
         raise ValueError("No downloadable video or audio stream was found.")
 
     author, handle = _author(info)

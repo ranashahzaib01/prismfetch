@@ -12,7 +12,7 @@
  * What lives here:
  *   1. Types            - PlatformInfo, VideoFormat, PhotoItem, VideoMedia,
  *                         CarouselMedia, MediaItem
- *   2. SUPPORTED_PLATFORMS - the 6 platforms shown as badges in the UI
+ *   2. SUPPORTED_PLATFORMS - the featured platforms shown as badges in the UI
  *   3. Inline SVG posters  - crisp data-URI images so no external image can
  *                            ever 404 or slow the page down
  *   4. MOCK_MEDIA       - one demo video + one demo photo carousel
@@ -25,14 +25,19 @@
 /* 1. TYPES - the contract                                                     */
 /* ========================================================================== */
 
-/** Short machine id for every platform PrismFetch understands. */
+/**
+ * Machine id of a featured platform, or "web" for any other public site.
+ */
 export type PlatformId =
   | "youtube"
   | "instagram"
   | "tiktok"
   | "facebook"
   | "twitter"
-  | "pinterest";
+  | "pinterest"
+  | "linkedin"
+  | "reddit"
+  | "web";
 
 /** Describes one supported platform (badge label, colours, sample link). */
 export interface PlatformInfo {
@@ -66,7 +71,7 @@ export interface VideoFormat {
   /** Resolution or bitrate, e.g. "1080p", "320 kbps". */
   quality: string;
   /** File container the user would receive. */
-  container: "mp4" | "mp3";
+  container: "mp4" | "webm" | "mov" | "mp3";
   /** Pre-formatted human file size, e.g. "48.2 MB". */
   sizeLabel: string;
   /** Audio-only rows get a different icon + accent in the UI. */
@@ -87,6 +92,8 @@ export interface PhotoItem {
   sizeLabel: string;
   /** Accessible description. */
   alt: string;
+  /** What the file really is, e.g. "PNG". Missing means JPG. */
+  format?: string;
 }
 
 /** Fields shared by every kind of media. */
@@ -100,7 +107,7 @@ interface MediaBase {
   author: string;
   /** @handle of the creator. */
   authorHandle: string;
-  /** Pre-formatted, display-ready stats. */
+  /** Pre-formatted, display-ready stats. An empty string hides that stat. */
   stats: {
     views: string;
     likes: string;
@@ -111,7 +118,7 @@ interface MediaBase {
 /** A single video with one or more downloadable formats. */
 export interface VideoMedia extends MediaBase {
   type: "video";
-  /** Poster image shown in the preview card. */
+  /** Poster image shown in the preview card. "" when the source has none. */
   thumbnail: string;
   /** Pre-formatted runtime, e.g. "12:48". */
   durationLabel: string;
@@ -190,7 +197,8 @@ function makePoster(options: {
 /* ========================================================================== */
 
 /**
- * The six platforms PrismFetch advertises. Clicking a badge loads its
+ * The platforms PrismFetch features. Any other public link works too - see
+ * `webPlatform()`. Clicking a badge loads its
  * `sampleUrl` and immediately runs a preview, so every badge is a live control.
  */
 export const SUPPORTED_PLATFORMS: PlatformInfo[] = [
@@ -254,14 +262,41 @@ export const SUPPORTED_PLATFORMS: PlatformInfo[] = [
     blurb: "Pins, idea pins and full image boards.",
     formatChips: ["JPG", "Carousel ZIP", "MP4"],
   },
+  {
+    id: "linkedin",
+    name: "LinkedIn",
+    domains: ["linkedin.com", "lnkd.in"],
+    sampleUrl: "https://www.linkedin.com/posts/prismfetch-demo-photo",
+    accent: "from-sky-500/80 to-blue-700/80",
+    demoKind: "carousel",
+    blurb: "Photos and videos from public posts.",
+    formatChips: ["JPG", "MP4", "MP3"],
+  },
+  {
+    id: "reddit",
+    name: "Reddit",
+    domains: ["reddit.com", "redd.it"],
+    sampleUrl: "https://www.reddit.com/r/prismfetch/comments/demo/",
+    accent: "from-orange-400/80 to-red-500/80",
+    demoKind: "video",
+    blurb: "Hosted videos with sound, plus image posts.",
+    formatChips: ["MP4", "MP3", "JPG"],
+  },
 ];
 
-/** Quick lookup by id - handy for both the UI and a future backend adapter. */
-export const PLATFORM_BY_ID: Record<PlatformId, PlatformInfo> =
-  SUPPORTED_PLATFORMS.reduce(
-    (acc, platform) => ({ ...acc, [platform.id]: platform }),
-    {} as Record<PlatformId, PlatformInfo>,
-  );
+/** The generic entry for a site that has no badge, named after its domain. */
+export function webPlatform(host: string): PlatformInfo {
+  return {
+    id: "web",
+    name: host,
+    domains: [host],
+    sampleUrl: `https://${host}/`,
+    accent: "from-teal-400/80 to-indigo-500/80",
+    demoKind: "video",
+    blurb: "Any public page with a video or photo.",
+    formatChips: ["MP4", "MP3", "JPG"],
+  };
+}
 
 /* ========================================================================== */
 /* 4. MOCK_MEDIA - the two demo payloads                                      */
@@ -427,7 +462,8 @@ export const MOCK_MEDIA: { video: VideoMedia; carousel: CarouselMedia } = {
 /* ========================================================================== */
 
 /**
- * Returns the matching PlatformInfo for a URL, or `null` when nothing matches.
+ * Returns the matching PlatformInfo for a URL, a generic "web" entry for any
+ * other complete hostname, or `null` while there is no usable host yet.
  * Tolerant on purpose: it works on half-typed URLs with no protocol, which is
  * exactly what the live "detected platform" pill needs.
  */
@@ -439,22 +475,31 @@ export function detectPlatform(rawUrl: string): PlatformInfo | null {
   const host = url
     .replace(/^[a-z]+:\/\//, "")
     .replace(/^www\./, "")
-    .split("/")[0];
+    .split(/[/?#]/)[0]
+    .replace(/:\d+$/, "");
 
-  return (
+  const featured =
     SUPPORTED_PLATFORMS.find((platform) =>
       platform.domains.some(
         (domain) => host === domain || host.endsWith(`.${domain}`),
       ),
-    ) ?? null
-  );
+    ) ?? null;
+  if (featured) return featured;
+
+  // At least "name.tld", so a half-typed word does not count as a site.
+  return /^[^\s.@]+(\.[^\s.@]+)*\.[^\s.@\d]{2,}$/.test(host)
+    ? webPlatform(host)
+    : null;
 }
 
 /** True when the string at least looks like a web link. */
 export function looksLikeUrl(rawUrl: string): boolean {
   const url = rawUrl.trim();
   if (url.length < 4 || /\s/.test(url)) return false;
-  return /^(https?:\/\/)?[a-z0-9-]+(\.[a-z0-9-]+)+(\/.*)?$/i.test(url);
+  if (/^[a-z][a-z0-9+.-]*:\/\//i.test(url) && !/^https?:\/\//i.test(url)) {
+    return false;
+  }
+  return detectPlatform(url) !== null;
 }
 
 /* ========================================================================== */
@@ -496,13 +541,15 @@ export async function resolveMockResponse(
     return {
       ok: false,
       error:
-        "Unsupported platform. PrismFetch handles YouTube, Instagram, TikTok, Facebook, X and Pinterest.",
+        "That does not look like a valid link. Try a full post URL.",
     };
   }
 
   // Which demo payload to show: an explicit override (test buttons) wins,
-  // otherwise the platform's natural content type is used.
-  const kind: MediaKind = options?.forceKind ?? platform.demoKind;
+  // then a direct image link, then the platform's natural content type.
+  const isImage = /\.(jpe?g|png|webp|gif)([?#]|$)/i.test(url);
+  const kind: MediaKind =
+    options?.forceKind ?? (isImage ? "carousel" : platform.demoKind);
 
   if (kind === "carousel") {
     return {
@@ -644,7 +691,19 @@ export function formatRelativeTime(savedAt: number, now = Date.now()): string {
   return `${weeks}w ago`;
 }
 
-/** Picks the best thumbnail for a history row, whatever the media type. */
+/** Stand-in poster for a video whose source publishes no thumbnail. */
+const NO_POSTER = makePoster({
+  width: 1280,
+  height: 720,
+  from: "#070b1c",
+  to: "#1f1b4d",
+  glow: "#22d3ee",
+  label: "", // the play button sits where the text would be
+});
+
+/** The best poster for any media. Never empty, so it is safe as an <img> src. */
 export function thumbnailFor(media: MediaItem): string {
-  return media.type === "video" ? media.thumbnail : media.photos[0].src;
+  return media.type === "video"
+    ? media.thumbnail || NO_POSTER
+    : media.photos[0].src;
 }

@@ -13,6 +13,9 @@ Design notes
     * The frontend is the source of truth for SHAPE. extractor.py maps yt-dlp
       onto `MediaItem` from data/mockMedia.ts, and platforms.py mirrors
       `SUPPORTED_PLATFORMS`. Nothing in the UI changes to go live.
+    * Any public link is accepted, and media is looked for in three tiers:
+      a direct media file, then yt-dlp, then the page's OpenGraph tags. See
+      `load_media()`. All three end up as one yt-dlp-shaped info dict.
     * Every request that takes a URL runs through `assert_safe_url()` first.
       Without it this service is an open SSRF proxy: anyone who can reach it
       could ask it to fetch http://localhost:8080 or a cloud metadata address
@@ -43,19 +46,25 @@ import os
 import re
 import shutil
 import socket
+import ssl
+import subprocess
 import sys
 import tempfile
+import threading
 import time
 import zipfile
 from contextlib import contextmanager
-from contextvars import ContextVar
+from concurrent.futures import ThreadPoolExecutor
+from contextvars import ContextVar, copy_context
 from functools import lru_cache
 from pathlib import Path
-from typing import Any, Iterator, Literal, Optional
-from urllib.error import HTTPError, URLError
-from urllib.parse import urljoin, urlparse
-from urllib.request import HTTPRedirectHandler, ProxyHandler, Request, build_opener
+from typing import Any, Iterator, Literal, NamedTuple, Optional
+from http.client import HTTPException as ProtocolError
+from urllib.error import HTTPError
+from urllib.parse import unquote, urljoin, urlparse
+from urllib.request import HTTPRedirectHandler, HTTPSHandler, ProxyHandler, Request, build_opener
 
+import certifi
 import yt_dlp
 from dotenv import load_dotenv
 from fastapi import BackgroundTasks, FastAPI, HTTPException, Query, Response
@@ -64,10 +73,27 @@ from fastapi.concurrency import run_in_threadpool
 from fastapi.middleware.cors import CORSMiddleware
 from fastapi.responses import FileResponse, JSONResponse
 from pydantic import BaseModel, Field
-from yt_dlp.downloader.external import FFmpegFD
+from yt_dlp.downloader import PROTOCOL_MAP
+from yt_dlp.networking.common import _REQUEST_HANDLERS
 
-from extractor import AUDIO_BITRATES, build_media_item, looks_like_image
-from platforms import PLATFORM_NAMES, detect_platform
+from extractor import (
+    AUDIO_BITRATES,
+    DIRECT_AUDIO_ID,
+    DIRECT_VIDEO_ID,
+    build_media_item,
+    build_photos,
+    looks_like_image,
+)
+from platforms import detect_platform
+from webpage import (
+    MIN_IMAGE_SIDE,
+    VIDEO_EXTS,
+    image_info,
+    looks_like_login,
+    media_kind,
+    parse_page,
+    url_ext,
+)
 
 # ---------------------------------------------------------------------------
 # Configuration
@@ -264,8 +290,10 @@ def _connect_audit_hook(event: str, args: tuple[Any, ...]) -> None:
     so this covers what URL checks cannot: redirects followed inside yt-dlp,
     media URLs taken from a page, and DNS answers that change after the check.
     """
-    if event != "socket.connect" or not _network_guarded.get():
+    if event not in ("socket.connect", "ftplib.connect") or not _network_guarded.get():
         return
+    if event == "ftplib.connect":
+        raise BlockedAddressError("Only http and https links are supported")
     address = args[1]
     if not (isinstance(address, tuple) and _is_public_address(str(address[0]))):
         raise BlockedAddressError(BLOCKED_MESSAGE)
@@ -280,8 +308,7 @@ def guarded_network() -> Iterator[None]:
     Only public addresses may be connected to inside this block.
 
     Scoped to the current worker thread so the server's own sockets are left
-    alone. Threads started inside the block are NOT covered, which is why
-    BASE_YDL_OPTS keeps yt-dlp single-threaded.
+    alone. Threads started inside the block inherit it (see below).
     """
     token = _network_guarded.set(True)
     try:
@@ -290,13 +317,34 @@ def guarded_network() -> Iterator[None]:
         _network_guarded.reset(token)
 
 
-def _refuse_ffmpeg_download(*_args: Any, **_kwargs: Any) -> bool:
+_original_thread_start = threading.Thread.start
+
+
+def _start_thread_guarded(self: threading.Thread) -> None:
+    """New threads begin with an empty context, so hand the guard on to them."""
+    if _network_guarded.get():
+        context, run = copy_context(), self.run
+        self.run = lambda: context.run(run)  # type: ignore[method-assign]
+    _original_thread_start(self)
+
+
+threading.Thread.start = _start_thread_guarded  # type: ignore[method-assign]
+
+
+def _refuse_external_download(*_args: Any, **_kwargs: Any) -> bool:
     raise yt_dlp.utils.DownloadError("This stream type is not supported")
 
 
-# ffmpeg is a separate process, so the guard above cannot see its connections.
-# It may still merge and convert local files, just not fetch URLs itself.
-FFmpegFD.real_download = _refuse_ffmpeg_download
+# curl_cffi opens its connections in C, out of the guard's sight. It is not in
+# requirements.txt; this keeps yt-dlp from using it if it is installed anyway.
+_REQUEST_HANDLERS.pop("CurlCFFI", None)
+
+# These downloaders hand the URL to another program (ffmpeg, rtmpdump, mpv...),
+# whose connections the guard cannot see. ffmpeg may still merge and convert
+# local files, just not fetch URLs itself.
+for _downloader in set(PROTOCOL_MAP.values()):
+    if _downloader.__module__.rpartition(".")[2] in {"external", "rtmp", "rtsp", "websocket", "niconico"}:
+        _downloader.real_download = _refuse_external_download
 
 
 def _is_public_ip(host: str) -> bool:
@@ -363,31 +411,30 @@ def assert_safe_url(url: str) -> str:
     return cleaned
 
 
-def require_supported_platform(url: str) -> dict[str, Any]:
-    """Map the URL to one of the six supported platforms, or raise 422."""
-    platform = detect_platform(url)
-    if platform is None:
-        raise HTTPException(
-            status_code=422,
-            detail=f"Unsupported platform. PrismFetch handles {PLATFORM_NAMES}.",
-        )
-    return platform
-
-
 # ---------------------------------------------------------------------------
 # Safety: short links and redirects
 # ---------------------------------------------------------------------------
 
-#: yt-dlp extractors that may run. "generic" (fetch any page) is left out, and
-#: so are the two that only follow short links - resolve_media_url() does that.
-ALLOWED_EXTRACTORS = [
-    r"youtube.*",
-    r"instagram.*",
-    r"tiktok.*",
-    r"facebook.*",
-    r"twitter(?!:shortener).*",
-    r"pinterest.*",
-]
+#: Every yt-dlp extractor except the two that only follow short links:
+#: resolve_media_url() does that, checking each step.
+ALLOWED_EXTRACTORS = ["default", r"-twitter:shortener", r"-vm\.tiktok"]
+_SHORT_LINK_EXTRACTORS = {"twitter:shortener", "vm.tiktok"}
+
+#: Hosts that only redirect. Several send browsers an interstitial page and a
+#: real redirect only to simple clients, so they are asked as one.
+SHORTENER_HOSTS = {
+    "lnkd.in", "t.co", "bit.ly", "pin.it", "tinyurl.com", "goo.gl", "ow.ly",
+    "buff.ly", "is.gd", "rb.gy", "cutt.ly", "shorturl.at", "fb.watch",
+    "instagr.am", "vm.tiktok.com", "vt.tiktok.com", "redd.it", "dai.ly",
+}
+
+BROWSER_UA = (
+    "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 "
+    "(KHTML, like Gecko) Chrome/143.0.0.0 Safari/537.36"
+)
+
+MAX_HTML_BYTES = 2 * 1024 * 1024
+MAX_PAGE_IMAGES = 20
 
 MAX_REDIRECTS = 5
 
@@ -411,61 +458,103 @@ class _CheckedRedirect(HTTPRedirectHandler):
 
 # ProxyHandler({}) = connect directly. Through a proxy the guard would only
 # ever see the proxy's address, never the real destination.
-_no_redirect_opener = build_opener(ProxyHandler({}), _NoRedirect)
-_image_opener = build_opener(ProxyHandler({}), _CheckedRedirect)
+# The system's trusted certificates plus certifi's: a fresh Windows install or
+# a slim container is missing roots that ordinary sites use.
+_tls = ssl.create_default_context()
+_tls.load_verify_locations(certifi.where())
+_no_redirect_opener = build_opener(ProxyHandler({}), HTTPSHandler(context=_tls), _NoRedirect)
+_checked_opener = build_opener(ProxyHandler({}), HTTPSHandler(context=_tls), _CheckedRedirect)
 
 
 @lru_cache(maxsize=1)
-def _platform_extractors() -> list[Any]:
-    pattern = re.compile("|".join(f"(?:{p})" for p in ALLOWED_EXTRACTORS), re.IGNORECASE)
+def _dedicated_extractors() -> list[Any]:
+    """Every extractor written for a specific site."""
     return [
         ie
         for ie in yt_dlp.extractor.gen_extractor_classes()
-        if pattern.fullmatch(ie.IE_NAME)
+        if ie.IE_NAME.lower() not in _SHORT_LINK_EXTRACTORS | {"generic"}
     ]
 
 
-def _next_hop(url: str) -> Optional[str]:
-    """The absolute URL this one redirects to, or None. Blocking."""
-    # t.co only sends a real redirect to non-browser clients.
-    request = Request(url, headers={"User-Agent": "curl/8.0"})
+def _open_checked(url: str, timeout: int = 10, referer: str = "") -> Any:
+    """
+    GET a URL like a browser, validating it and every redirect after it.
+
+    Call inside guarded_network(), which must also cover reading the body.
+    """
+    headers = {"User-Agent": BROWSER_UA, "Accept": "*/*", "Accept-Language": "en;q=0.9"}
+    if referer:
+        headers["Referer"] = referer
+    return _checked_opener.open(Request(assert_safe_url(url), headers=headers), timeout=timeout)
+
+
+class Probe(NamedTuple):
+    """What a server says about a URL, without following it."""
+
+    location: Optional[str] = None
+    content_type: str = ""
+
+
+def _probe(url: str) -> Probe:
+    """
+    Ask for one URL and report its redirect target or Content-Type. Blocking.
+
+    A refusal (403, timeout...) gives an empty Probe: yt-dlp may still know how
+    to talk to that site.
+    """
+    host = (urlparse(url).hostname or "").lower().removeprefix("www.")
+    agent = "curl/8.0" if host in SHORTENER_HOSTS else BROWSER_UA
+    request = Request(url, headers={"User-Agent": agent, "Accept": "*/*"})
     try:
-        with guarded_network(), _no_redirect_opener.open(request, timeout=10):
-            return None
+        with guarded_network(), _no_redirect_opener.open(request, timeout=10) as response:
+            return Probe(content_type=response.headers.get("Content-Type", ""))
     except HTTPError as error:
         location = error.headers.get("Location")
         error.close()
         if error.code in (301, 302, 303, 307, 308) and location:
-            return urljoin(url, location)
-        return None
-    except (URLError, OSError, ValueError) as error:
+            return Probe(location=urljoin(url, location))
+        return Probe()
+    except (OSError, ValueError, ProtocolError) as error:
         if BLOCKED_MESSAGE in str(error):
             raise HTTPException(status_code=400, detail=f"{BLOCKED_MESSAGE}.")
-        raise HTTPException(status_code=502, detail="That short link could not be opened.")
+        return Probe()
 
 
-def resolve_media_url(url: str) -> tuple[str, dict[str, Any]]:
+class Resolved(NamedTuple):
+    """The final URL of a pasted link."""
+
+    url: str
+    platform: dict[str, Any]
+    #: "video" / "image" when the URL is the media file itself (Tier 1).
+    kind: Optional[str] = None
+
+
+def resolve_media_url(url: str) -> Resolved:
     """
-    Validate a URL and follow short links to the real post. Blocking.
+    Validate a URL and follow its redirects to the real page. Blocking.
 
-    t.co, pin.it, fb.watch and similar can point anywhere, so each step is
-    checked for BOTH a public address and a supported platform before it is
-    requested. Stops at the first URL a platform extractor recognises.
+    A short link can point anywhere, so every hop goes through
+    assert_safe_url() before it is requested. Stops early at a URL a dedicated
+    extractor recognises: requesting it would often just earn a login redirect.
     """
-    for _ in range(MAX_REDIRECTS + 1):
+    seen: set[str] = set()
+
+    while len(seen) <= MAX_REDIRECTS:
         url = assert_safe_url(url)
-        platform = require_supported_platform(url)
+        platform = detect_platform(url)
 
-        if any(ie.suitable(url) for ie in _platform_extractors()):
-            return url, platform
+        is_file = url_ext(url) in VIDEO_EXTS or media_kind(url) == "image"
+        if not is_file and any(ie.suitable(url) for ie in _dedicated_extractors()):
+            return Resolved(url, platform)
 
-        target = _next_hop(url)
-        if target is None:
-            raise HTTPException(
-                status_code=422,
-                detail="That link does not lead to a post that can be downloaded.",
-            )
-        url = target
+        seen.add(url)
+        probe = _probe(url)
+        if probe.location is None:
+            return Resolved(url, platform, media_kind(url, probe.content_type))
+        if probe.location in seen:
+            # Redirecting to itself: a cookie check, not a short link.
+            return Resolved(url, platform)
+        url = probe.location
 
     raise HTTPException(status_code=422, detail="That link redirects too many times.")
 
@@ -485,15 +574,22 @@ def safe_filename(name: str, fallback: str = "prismfetch") -> str:
 BASE_YDL_OPTS: dict[str, Any] = {
     "quiet": True,
     "no_warnings": True,
+    "noprogress": True,
     "noplaylist": False,
     # Surface the real reason instead of printing to stderr and continuing.
     "ignoreerrors": False,
     "allowed_extractors": ALLOWED_EXTRACTORS,
-    # The three below keep every connection visible to guarded_network():
-    # no proxy, no helper threads, no external downloader.
+    # Keep every connection visible to guarded_network(): no proxy, and HLS is
+    # fetched by yt-dlp itself instead of by ffmpeg.
     "proxy": "",
-    "concurrent_fragment_downloads": 1,
     "hls_prefer_native": True,
+    # A downloaded "video" may really be a playlist naming other URLs or files.
+    "postprocessor_args": {"ffmpeg_i": ["-protocol_whitelist", "file,crypto,data"]},
+    "socket_timeout": 15,
+    "retries": 3,
+    "fragment_retries": 3,
+    # A channel or board link must not turn into thousands of requests.
+    "playlist_items": "1:20",
 }
 
 
@@ -509,6 +605,11 @@ FFMPEG_HINT = (
 )
 
 
+_YTDLP_ADVICE = re.compile(
+    r"[;.]? *(?:please report this issue|Use --cookies|See +https?://|Also see|Check if this post)"
+)
+
+
 def _classify_media_error(message: str) -> HTTPException:
     """
     Turn a yt-dlp failure message into an HTTP error the UI can present.
@@ -518,6 +619,9 @@ def _classify_media_error(message: str) -> HTTPException:
     "private post" from "bot check" from "broken TLS" is to read the text.
     Order matters - the earlier branches are substrings of the later ones.
     """
+    # Drop yt-dlp's stock advice. It says things like "Confirm you are on the
+    # latest version" and "Use --cookies", which would match the checks below.
+    message = _YTDLP_ADVICE.split(message, maxsplit=1)[0].strip()
     lowered = message.lower()
 
     if BLOCKED_MESSAGE.lower() in lowered:
@@ -526,7 +630,7 @@ def _classify_media_error(message: str) -> HTTPException:
     # BEFORE the private/login branch: the bot-check message also contains
     # "sign in", and calling it "private" sends the user hunting for the wrong
     # problem. This is a block on the SERVER's IP, not a bad link.
-    if "not a bot" in lowered or "confirm you" in lowered or "captcha" in lowered:
+    if "not a bot" in lowered or "captcha" in lowered:
         return HTTPException(
             status_code=429,
             detail=(
@@ -560,7 +664,23 @@ def _classify_media_error(message: str) -> HTTPException:
             detail="The platform is rate-limiting this server. Wait a minute and try again.",
         )
 
-    if "private" in lowered or "login" in lowered or "sign in" in lowered:
+    if "drm" in lowered:
+        return HTTPException(
+            status_code=422,
+            detail="That video is DRM-protected, so it cannot be downloaded.",
+        )
+
+    if "impersonat" in lowered:
+        # Would need curl_cffi, whose connections guarded_network() cannot see.
+        return HTTPException(
+            status_code=422,
+            detail="That site only answers real browsers, so it cannot be read from here.",
+        )
+
+    if any(
+        sign in lowered
+        for sign in ("private", "login", "sign in", "logged-in", "logged in", "authentication is required")
+    ):
         return HTTPException(
             status_code=422,
             detail="That post is private or needs a sign-in, so it cannot be fetched.",
@@ -575,7 +695,7 @@ def _classify_media_error(message: str) -> HTTPException:
     if "unsupported url" in lowered or "no suitable extractor" in lowered:
         return HTTPException(
             status_code=422,
-            detail=f"Unsupported link. PrismFetch handles {PLATFORM_NAMES}.",
+            detail="No downloadable video or photo was found at that link.",
         )
 
     if "geo" in lowered and "restrict" in lowered:
@@ -625,6 +745,239 @@ def _extract_info(url: str) -> dict[str, Any]:
         )
 
     return info
+
+
+# ---------------------------------------------------------------------------
+# The three tiers
+# ---------------------------------------------------------------------------
+
+
+def _probe_photo(url: str, referer: str = "") -> Optional[dict[str, Any]]:
+    """
+    Check that a URL really is a photo, reading only its first 64 KB.
+
+    Returns a yt-dlp-shaped image entry, or None for icons and non-images.
+    """
+    try:
+        with guarded_network(), _open_checked(url, referer=referer) as response:
+            head = response.read(64 * 1024)
+            length = response.headers.get("Content-Length") or ""
+    except (HTTPException, OSError, ValueError, ProtocolError):
+        return None
+
+    details = image_info(head)
+    if details is None:
+        return None
+    ext, width, height = details
+    # 0 = a JPEG whose size sits past the first 64 KB; certainly not an icon.
+    if width and min(width, height) < MIN_IMAGE_SIDE:
+        return None
+
+    return {
+        "_type": "image",
+        "url": url,
+        "ext": ext,
+        "width": width or None,
+        "height": height or None,
+        "filesize": int(length) if length.isdigit() else None,
+    }
+
+
+def _probe_video(url: str, referer: str = "") -> Optional[dict[str, Any]]:
+    """Check that a URL really is a video file, reading only its headers."""
+    try:
+        with guarded_network(), _open_checked(url, referer=referer) as response:
+            content_type = response.headers.get("Content-Type", "")
+            length = response.headers.get("Content-Length") or ""
+            final_url = response.geturl()
+    except (HTTPException, OSError, ValueError, ProtocolError):
+        return None
+
+    if media_kind(final_url, content_type) != "video":
+        return None
+
+    mime = content_type.split(";")[0].strip().lower()
+    ext = {"video/webm": "webm", "video/quicktime": "mov"}.get(mime, "mp4")
+    return {"url": url, "ext": ext, "filesize": int(length) if length.isdigit() else None}
+
+
+def _fallback_info(page_url: str, title: str, site_name: str = "") -> dict[str, Any]:
+    """The fields Tier 1 and Tier 3 share."""
+    domain = (urlparse(page_url).hostname or "").lower().removeprefix("www.")
+    return {
+        "id": page_url,
+        "title": title or f"Media from {domain}",
+        "uploader": site_name or domain,
+        "_domain": domain,
+        "_no_stats": True,
+        "_referer": page_url,
+    }
+
+
+def _direct_file_info(url: str, kind: str) -> Optional[dict[str, Any]]:
+    """Tier 1: the link IS the media file."""
+    name = unquote(Path(urlparse(url).path).stem)
+    info = _fallback_info(url, name)
+    if kind == "video":
+        video = _probe_video(url)
+        return {**info, "_direct_video": url, **video} if video else None
+
+    photo = _probe_photo(url)
+    return {**info, "entries": [photo]} if photo else None
+
+
+def _page_info(url: str) -> dict[str, Any]:
+    """
+    Tier 3: read the page's own OpenGraph / Twitter / <video> tags. Blocking.
+
+    Raises HTTPException(422) when the page offers nothing usable.
+    """
+    try:
+        with guarded_network(), _open_checked(url) as response:
+            final_url = response.geturl()
+            content_type = response.headers.get("Content-Type", "")
+            if "html" not in content_type.lower():
+                raise HTTPException(
+                    status_code=422,
+                    detail="No downloadable video or photo was found at that link.",
+                )
+            # Read in pieces against a deadline: the socket timeout alone would
+            # let a server drip one byte at a time forever.
+            deadline = time.monotonic() + 10
+            body = b""
+            while len(body) < MAX_HTML_BYTES and time.monotonic() < deadline:
+                chunk = response.read1(64 * 1024)
+                if not chunk:
+                    break
+                body += chunk
+            charset = response.headers.get_content_charset() or "utf-8"
+    except HTTPError as error:
+        error.close()
+        if error.code in (401, 403, 999):
+            detail = "That site refused the request. The post may need a sign-in."
+        else:
+            detail = f"That page could not be opened (the site replied {error.code})."
+        raise HTTPException(status_code=422, detail=detail)
+    except (OSError, ValueError, ProtocolError) as error:
+        if BLOCKED_MESSAGE in str(error):
+            raise HTTPException(status_code=400, detail=f"{BLOCKED_MESSAGE}.")
+        if isinstance(getattr(error, "reason", error), ssl.SSLError):
+            raise _classify_media_error("certificate verify failed")
+        raise HTTPException(status_code=422, detail="That page could not be opened.")
+
+    if looks_like_login(final_url):
+        raise HTTPException(
+            status_code=422,
+            detail="That post needs a sign-in, so it cannot be fetched.",
+        )
+
+    try:
+        html = body[:MAX_HTML_BYTES].decode(charset, "replace")
+    except LookupError:  # the page named an encoding that does not exist
+        html = body[:MAX_HTML_BYTES].decode("utf-8", "replace")
+
+    page = parse_page(html, final_url)
+    info = _fallback_info(final_url, page.title, page.site_name)
+
+    for video_url in page.videos[:3]:
+        video = _probe_video(video_url, referer=final_url)
+        if video:
+            thumbnail = page.images[0] if page.images else ""
+            return {**info, "_direct_video": video_url, "thumbnail": thumbnail, **video}
+
+    # A player page instead of a file. Sites such as Vimeo refuse their normal
+    # page but publish an embed that yt-dlp can read.
+    for player_url in page.videos[:3]:
+        if player_url != url and any(
+            ie.suitable(player_url) for ie in _dedicated_extractors()
+        ):
+            try:
+                player = _extract_info(assert_safe_url(player_url))
+            except HTTPException:
+                continue
+            if player.get("formats"):
+                # /api/download must start from the player too.
+                return {**player, "_source_url": player_url}
+
+    if page.is_video_page:
+        # Its images are only the poster. Offering that as "the photo" would
+        # hide the fact that the video could not be read.
+        raise HTTPException(
+            status_code=422,
+            detail="That page has a video, but it cannot be downloaded from here.",
+        )
+
+    with ThreadPoolExecutor(max_workers=6) as pool:
+        photos = [
+            photo
+            for photo in pool.map(
+                lambda image: _probe_photo(image, final_url), page.images[:MAX_PAGE_IMAGES]
+            )
+            if photo
+        ]
+    if not photos:
+        raise HTTPException(
+            status_code=422,
+            detail=(
+                "No public video or photo was found on that page. It may need "
+                "a sign-in, or it may only contain text."
+            ),
+        )
+    return {**info, "entries": photos}
+
+
+def _has_media(info: dict[str, Any]) -> bool:
+    return bool(
+        info.get("formats") or info.get("url") or any(info.get("entries") or [])
+    )
+
+
+def load_media(resolved: Resolved) -> dict[str, Any]:
+    """
+    Find the media behind a resolved link. Blocking.
+
+    Tier 1 - the URL is a video or image file.
+    Tier 2 - yt-dlp knows the site, or finds a player on the page.
+    Tier 3 - the page's own OpenGraph / Twitter / <video> tags.
+    """
+    if resolved.kind:
+        info = _direct_file_info(resolved.url, resolved.kind)
+        if info:
+            return info
+
+    if looks_like_login(resolved.url):
+        raise HTTPException(
+            status_code=422,
+            detail="That post needs a sign-in, so it cannot be fetched.",
+        )
+
+    try:
+        info = _extract_info(resolved.url)
+        # Lazy playlists are read once here and used several times later.
+        if info.get("entries") is not None:
+            info["entries"] = list(info["entries"])
+        if _has_media(info):
+            return info
+        ytdlp_error = None
+    except HTTPException as error:
+        # Blocked address, bot check or broken TLS: the page would only repeat
+        # it, or answer with a placeholder image.
+        if error.status_code != 422 and error.status_code != 500:
+            raise
+        ytdlp_error = error
+
+    try:
+        return _page_info(resolved.url)
+    except HTTPException as page_error:
+        # yt-dlp's reason ("private", "removed") beats "nothing found", unless
+        # it is only a raw extractor message.
+        if (
+            ytdlp_error is not None
+            and page_error.status_code == 422
+            and not str(ytdlp_error.detail).startswith(("Could not read", "Unexpected", "No downloadable"))
+        ):
+            raise ytdlp_error
+        raise
 
 
 # ---------------------------------------------------------------------------
@@ -695,15 +1048,16 @@ async def extract(payload: ExtractRequest) -> dict[str, Any]:
 
     Errors
         400 - malformed, non-http(s), or private/local address
-        422 - valid link, but unsupported / private / removed / empty
+        422 - valid link, but private / removed / no video or photo in it
         500 - unexpected extractor failure
     """
-    url, platform = await run_in_threadpool(resolve_media_url, payload.url)
-
-    info = await run_in_threadpool(_extract_info, url)
+    resolved = await run_in_threadpool(resolve_media_url, payload.url)
+    info = await run_in_threadpool(load_media, resolved)
 
     try:
-        return build_media_item(info, url, platform)
+        return build_media_item(
+            info, info.get("_source_url", resolved.url), resolved.platform
+        )
     except ValueError as error:
         raise HTTPException(status_code=422, detail=str(error))
 
@@ -711,6 +1065,54 @@ async def extract(payload: ExtractRequest) -> dict[str, Any]:
 # ---------------------------------------------------------------------------
 # GET /api/download
 # ---------------------------------------------------------------------------
+
+
+def _stop_when_too_big(progress: dict[str, Any]) -> None:
+    """yt-dlp progress hook: give up as soon as the limit is passed."""
+    if (progress.get("downloaded_bytes") or 0) > MAX_FILE_SIZE_BYTES:
+        raise _too_big()
+
+
+def _fetch_file(url: str, destination: Path, referer: str = "") -> None:
+    """Stream one file to disk, up to the size limit. Blocking."""
+    with guarded_network(), _open_checked(url, timeout=30, referer=referer) as response:
+        with destination.open("wb") as output:
+            written = 0
+            while chunk := response.read(1024 * 1024):
+                written += len(chunk)
+                if written > MAX_FILE_SIZE_BYTES:
+                    raise _too_big()
+                output.write(chunk)
+
+
+def _download_direct(resolved: Resolved, workdir: str, bitrate: Optional[int]) -> Path:
+    """Download a Tier 1 / Tier 3 video file, or its audio as MP3. Blocking."""
+    info = load_media(resolved)
+    if not info.get("_direct_video"):
+        raise HTTPException(
+            status_code=422, detail="That page no longer offers a direct video file."
+        )
+
+    video = Path(workdir) / f"{safe_filename(info['title'])}.{info['ext']}"
+    _fetch_file(info["_direct_video"], video, info["_referer"])
+    if bitrate is None:
+        return video
+
+    audio = video.with_suffix(".mp3")
+    result = subprocess.run(  # noqa: S603 - fixed arguments, no shell
+        [
+            "ffmpeg", "-nostdin", "-loglevel", "error",
+            # The "video" may really be a playlist naming other URLs.
+            "-protocol_whitelist", "file", "-i", f"file:{video}",
+            "-vn", "-b:a", f"{bitrate}k", f"file:{audio}",
+        ],
+        capture_output=True,
+        timeout=240,
+        check=False,
+    )
+    if result.returncode != 0 or not audio.exists():
+        raise HTTPException(status_code=422, detail="That video has no audio track.")
+    return audio
 
 
 def _download_media(url: str, format_selector: str, workdir: str) -> Path:
@@ -730,6 +1132,8 @@ def _download_media(url: str, format_selector: str, workdir: str) -> Path:
         **BASE_YDL_OPTS,
         "format": format_selector,
         "outtmpl": str(Path(workdir) / "%(title).80s.%(ext)s"),
+        "playlist_items": "1",
+        "progress_hooks": [_stop_when_too_big],
         "merge_output_format": "mp4",
     }
 
@@ -767,6 +1171,8 @@ def _download_audio(url: str, bitrate: int, workdir: str) -> Path:
             **BASE_YDL_OPTS,
             "format": selector,
             "outtmpl": str(Path(workdir) / "%(title).80s.%(ext)s"),
+            "playlist_items": "1",
+            "progress_hooks": [_stop_when_too_big],
             "postprocessors": [
                 {
                     "key": "FFmpegExtractAudio",
@@ -780,6 +1186,8 @@ def _download_audio(url: str, bitrate: int, workdir: str) -> Path:
             with guarded_network(), yt_dlp.YoutubeDL(options) as ydl:
                 ydl.download([url])
             return _only_file_in(workdir, preferred_suffix=".mp3")
+        except HTTPException:  # over the size limit; "best" is only bigger
+            raise
         except Exception as error:  # noqa: BLE001 - retried below
             last_error = error
 
@@ -810,47 +1218,56 @@ def _only_file_in(workdir: str, preferred_suffix: Optional[str] = None) -> Path:
     return max(files, key=lambda p: p.stat().st_size)
 
 
-def _fetch_image(image_url: str, destination: Path) -> None:
-    """Download one carousel image. Blocking."""
-    assert_safe_url(image_url)
-    request = Request(
-        image_url,
-        headers={"User-Agent": "Mozilla/5.0 (compatible; PrismFetch/1.0)"},
-    )
-    # Redirects are re-validated by _CheckedRedirect, connections by the guard.
-    with guarded_network(), _image_opener.open(request, timeout=30) as response:
-        destination.write_bytes(response.read(MAX_FILE_SIZE_BYTES + 1))
+def _fetch_image(image_url: str, folder: Path, name: str, referer: str = "") -> Path:
+    """
+    Download one image and name it after what it really is. Blocking.
+
+    The extension comes from the bytes, not the URL, and anything that is not
+    an image (an error page, say) is refused rather than saved as a photo.
+    """
+    path = folder / f"{name}.part"
+    _fetch_file(image_url, path, referer)
+
+    with path.open("rb") as image:
+        details = image_info(image.read(64))
+    if details is None:
+        raise HTTPException(
+            status_code=422, detail="The site did not return a usable image."
+        )
+    return path.rename(folder / f"{name}.{details[0]}")
 
 
 def _collect_photo_urls(info: dict[str, Any]) -> list[str]:
-    """Every downloadable image URL in a carousel post, in order."""
-    entries = [e for e in (info.get("entries") or []) if e]
-    images = [e for e in entries if looks_like_image(e)]
+    """Image URLs in the exact order (and numbering) /api/extract returned."""
+    images = [e for e in (info.get("entries") or []) if e and looks_like_image(e)]
+    return [photo["src"] for photo in build_photos(images, "")]
 
-    urls: list[str] = []
-    for entry in images:
-        url = entry.get("url")
-        if not url:
-            thumbnails = entry.get("thumbnails") or []
-            url = thumbnails[-1].get("url") if thumbnails else entry.get("thumbnail")
-        if url:
-            urls.append(url)
 
-    return urls
+def _too_big(size: Optional[int] = None) -> HTTPException:
+    actual = f"{size / 1024 / 1024:.0f} MB, " if size else ""
+    return HTTPException(
+        status_code=413,
+        detail=(
+            f"That file is {actual}over the {MAX_FILE_SIZE_MB} MB limit. Pick a "
+            "lower quality, or raise MAX_FILE_SIZE_MB in backend/.env."
+        ),
+    )
 
 
 def _enforce_size_limit(path: Path) -> None:
     """Refuse to send anything over MAX_FILE_SIZE_MB."""
     size = path.stat().st_size
     if size > MAX_FILE_SIZE_BYTES:
-        raise HTTPException(
-            status_code=413,
-            detail=(
-                f"That file is {size / 1024 / 1024:.0f} MB, over the "
-                f"{MAX_FILE_SIZE_MB} MB limit. Pick a lower quality, or raise "
-                "MAX_FILE_SIZE_MB in backend/.env."
-            ),
-        )
+        raise _too_big(size)
+
+
+#: By extension, so a .webm or .png is never announced as something else.
+MEDIA_TYPES = {
+    ".mp4": "video/mp4", ".m4v": "video/mp4", ".webm": "video/webm",
+    ".mov": "video/quicktime", ".mkv": "video/x-matroska", ".mp3": "audio/mpeg",
+    ".jpg": "image/jpeg", ".png": "image/png", ".webp": "image/webp",
+    ".gif": "image/gif", ".zip": "application/zip",
+}
 
 
 @app.get("/api/download", tags=["media"])
@@ -861,7 +1278,8 @@ async def download(
         None,
         description=(
             "yt-dlp format selector from `VideoFormat.id`, e.g. "
-            "`bestvideo[height<=720][ext=mp4]+bestaudio[ext=m4a]/...`"
+            "`bestvideo[height<=720][ext=mp4]+bestaudio[ext=m4a]/...`, or "
+            "`direct` / `direct-mp3` for media that is one plain file"
         ),
     ),
     # NOTE: the query parameter is still called `type` on the wire (via the
@@ -883,14 +1301,15 @@ async def download(
     Modes
         format_id=<selector>  a video stream (merged when ffmpeg is present)
         type=mp3&bitrate=320  audio transcoded to MP3 (needs ffmpeg)
-        type=cover            the video's cover thumbnail as a JPG
+        type=cover            the video's cover thumbnail
         type=image&index=2    one carousel photo
         type=zip&indexes=1,3  selected carousel photos as a ZIP (all if omitted)
 
     Everything is written into a fresh temporary directory which a
     BackgroundTask removes once the response has been fully delivered.
     """
-    url, _platform = await run_in_threadpool(resolve_media_url, url)
+    resolved = await run_in_threadpool(resolve_media_url, url)
+    url = resolved.url
 
     if download_type == "mp3" and bitrate not in AUDIO_BITRATES:
         raise HTTPException(
@@ -906,9 +1325,16 @@ async def download(
     background_tasks.add_task(shutil.rmtree, workdir, True)
 
     try:
-        if download_type == "mp3":
+        if format_id in (DIRECT_VIDEO_ID, DIRECT_AUDIO_ID):
+            path = await run_in_threadpool(
+                _download_direct,
+                resolved,
+                workdir,
+                bitrate if download_type == "mp3" else None,
+            )
+
+        elif download_type == "mp3":
             path = await run_in_threadpool(_download_audio, url, bitrate, workdir)
-            media_type = "audio/mpeg"
 
         elif download_type == "cover":
             # The cover thumbnail has to come through the server in live mode.
@@ -917,7 +1343,7 @@ async def download(
             # CDN thumbnail is cross-origin and would TAINT the canvas, making
             # toDataURL() throw a SecurityError. Fetching it here sidesteps
             # that entirely and needs no CORS cooperation from the CDN.
-            info = await run_in_threadpool(_extract_info, url)
+            info = await run_in_threadpool(load_media, resolved)
 
             thumbnail = info.get("thumbnail")
             if not thumbnail:
@@ -930,12 +1356,16 @@ async def download(
                 )
 
             title = safe_filename(info.get("title") or "prismfetch")
-            path = Path(workdir) / f"{title} - cover.jpg"
-            await run_in_threadpool(_fetch_image, thumbnail, path)
-            media_type = "image/jpeg"
+            path = await run_in_threadpool(
+                _fetch_image,
+                thumbnail,
+                Path(workdir),
+                f"{title} - cover",
+                info.get("_referer", ""),
+            )
 
         elif download_type in ("image", "zip"):
-            info = await run_in_threadpool(_extract_info, url)
+            info = await run_in_threadpool(load_media, resolved)
             photo_urls = _collect_photo_urls(info)
 
             if not photo_urls:
@@ -951,9 +1381,13 @@ async def download(
                         status_code=422,
                         detail=f"That post only has {len(photo_urls)} photos.",
                     )
-                path = Path(workdir) / f"{title} - {index}.jpg"
-                await run_in_threadpool(_fetch_image, photo_urls[index - 1], path)
-                media_type = "image/jpeg"
+                path = await run_in_threadpool(
+                    _fetch_image,
+                    photo_urls[index - 1],
+                    Path(workdir),
+                    f"{title} - {index}",
+                    info.get("_referer", ""),
+                )
 
             else:  # download_type == "zip"
                 # No `indexes` means every photo in the post.
@@ -978,14 +1412,17 @@ async def download(
                 images_dir.mkdir()
                 for i in wanted:
                     await run_in_threadpool(
-                        _fetch_image, photo_urls[i - 1], images_dir / f"{i:02d}.jpg"
+                        _fetch_image,
+                        photo_urls[i - 1],
+                        images_dir,
+                        f"{i:02d}",
+                        info.get("_referer", ""),
                     )
 
                 path = Path(workdir) / f"{title}.zip"
                 with zipfile.ZipFile(path, "w", zipfile.ZIP_DEFLATED) as archive:
                     for image in sorted(images_dir.iterdir()):
                         archive.write(image, arcname=image.name)
-                media_type = "application/zip"
 
         else:
             if not format_id:
@@ -994,7 +1431,6 @@ async def download(
                     detail="Pass either `format_id` or `type` (mp3 / image / zip).",
                 )
             path = await run_in_threadpool(_download_media, url, format_id, workdir)
-            media_type = "video/mp4"
 
         _enforce_size_limit(path)
 
@@ -1024,7 +1460,7 @@ async def download(
 
     return FileResponse(
         path=path,
-        media_type=media_type,
+        media_type=MEDIA_TYPES.get(path.suffix.lower(), "application/octet-stream"),
         filename=safe_filename(path.stem) + path.suffix,
         background=background_tasks,
     )
